@@ -5,6 +5,7 @@ const LocalStrategy = require('passport-local').Strategy;
 const { usersAsync, userCollectionAccessAsync, roleAtLeast } = require('../database/db');
 const { asyncHandler } = require('../utils/async-handler');
 const { verifyPassword } = require('../utils/passwords');
+const { isBackgroundRequest } = require('../utils/request-kind');
 
 const SQLITE_UTC_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
 
@@ -127,11 +128,56 @@ function isUsableAccount(user) {
   return !!user && user.status === 'active';
 }
 
+// ── Denials: one shape per request kind ────────────────────────────────────
+// #123 (FR4): the guards answered page scripts' fetch() calls with redirects
+// and HTML error pages, which fetch follows and reads as success, and every
+// unauthenticated hit overwrote `returnTo`, so a background poll could send
+// the user to raw JSON after sign-in. Per docs/development-principles.md
+// "Guards must be symmetric", every guard below denies through these helpers,
+// and the request kind comes from the one shared predicate in
+// utils/request-kind.js. Page requests keep exactly their previous responses.
+
+const AUTH_REQUIRED_MESSAGE = 'Authentication required.';
+
+/** Remember where to go after sign-in — only for a page navigation (GET). */
+function rememberReturnTo(req) {
+  if (req.method === 'GET' && !isBackgroundRequest(req)) {
+    req.session.returnTo = req.originalUrl;
+  }
+}
+
+/** Not signed in: 401 JSON for background requests, /login for pages. */
+function denyUnauthenticated(req, res) {
+  if (isBackgroundRequest(req)) {
+    return res.status(401).json({ error: AUTH_REQUIRED_MESSAGE, code: 'auth_required' });
+  }
+  rememberReturnTo(req);
+  return res.redirect('/login');
+}
+
+/** Signed in but refused: JSON for background requests, the error page otherwise. */
+function deny(req, res, status, message, code) {
+  if (isBackgroundRequest(req)) {
+    return res.status(status).json({ error: message, code });
+  }
+  return res.status(status).render('error', { message, error: {} });
+}
+
+/** A pending account: 403 JSON for background requests, /pending for pages. */
+function denyPending(req, res) {
+  if (isBackgroundRequest(req)) {
+    return res.status(403).json({ error: 'Account pending approval.', code: 'account_pending' });
+  }
+  return res.redirect('/pending');
+}
+
 // Wait for passport's logout to complete before redirecting — it writes the
 // session, and redirecting synchronously alongside it races the store. The
 // message is status-derived: 'rejected' is the only status that means "request
 // declined", and the whole point of routing every guard through
-// isUsableAccount is that a fourth status can appear.
+// isUsableAccount is that a fourth status can appear. A background request
+// gets 401 JSON once the session is ended; the message still waits in
+// `authError` for the next visit to /login.
 function endUnusableSession(req, res, next) {
   const message = req.user && req.user.status === 'rejected'
     ? 'Your account request was not approved.'
@@ -139,6 +185,9 @@ function endUnusableSession(req, res, next) {
   return req.logout((err) => {
     if (err) return next(err);
     req.session.authError = message;
+    if (isBackgroundRequest(req)) {
+      return res.status(401).json({ error: AUTH_REQUIRED_MESSAGE, code: 'auth_required' });
+    }
     return res.redirect('/login');
   });
 }
@@ -146,20 +195,15 @@ function endUnusableSession(req, res, next) {
 /** Allow unauthenticated visitors through (for world-public content) */
 function optionalAuth(req, res, next) {
   if (!req.isAuthenticated()) return next();
-  if (req.user.status === 'pending') return res.redirect('/pending');
+  if (req.user.status === 'pending') return denyPending(req, res);
   if (!isUsableAccount(req.user)) return endUnusableSession(req, res, next);
   next();
 }
 
 /** Redirect unauthenticated or non-active requests to /login */
 function requireAuth(req, res, next) {
-  if (!req.isAuthenticated()) {
-    req.session.returnTo = req.originalUrl;
-    return res.redirect('/login');
-  }
-  if (req.user.status === 'pending') {
-    return res.redirect('/pending');
-  }
+  if (!req.isAuthenticated()) return denyUnauthenticated(req, res);
+  if (req.user.status === 'pending') return denyPending(req, res);
   if (!isUsableAccount(req.user)) return endUnusableSession(req, res, next);
   next();
 }
@@ -167,17 +211,15 @@ function requireAuth(req, res, next) {
 /** Return 401 JSON for unauthenticated API requests */
 function requireAuthApi(req, res, next) {
   if (!req.isAuthenticated() || !isUsableAccount(req.user)) {
-    return res.status(401).json({ error: 'Authentication required.' });
+    // Same body as the other guards' background denial (#123).
+    return res.status(401).json({ error: AUTH_REQUIRED_MESSAGE, code: 'auth_required' });
   }
   next();
 }
 
 /** Redirect non-admin requests to / with an error flash */
 function requireAdmin(req, res, next) {
-  if (!req.isAuthenticated()) {
-    req.session.returnTo = req.originalUrl;
-    return res.redirect('/login');
-  }
+  if (!req.isAuthenticated()) return denyUnauthenticated(req, res);
   // Status as well as role. /admin and /manage are mounted behind only the role
   // guards, so without this a revoked admin keeps those surfaces — today that
   // is masked because routes/documents.js is mounted at '/' ahead of them and
@@ -185,54 +227,45 @@ function requireAdmin(req, res, next) {
   // not a guarantee.
   if (!isUsableAccount(req.user)) return endUnusableSession(req, res, next);
   if (req.user.role === 'admin') return next();
-  res.status(403).render('error', { message: 'Admin access required.', error: {} });
+  return deny(req, res, 403, 'Admin access required.', 'forbidden');
 }
 
 /** Require at least the given role on the collection identified by req.params */
 function requireCollectionRole(minRole) {
   return asyncHandler(async (req, res, next) => {
-    if (!req.isAuthenticated()) {
-      req.session.returnTo = req.originalUrl;
-      return res.redirect('/login');
-    }
+    if (!req.isAuthenticated()) return denyUnauthenticated(req, res);
     if (!isUsableAccount(req.user)) return endUnusableSession(req, res, next);
     if (req.user.role === 'admin') return next();
     const collectionId = parseInt(req.params.collectionId || req.params.id);
     if (isNaN(collectionId)) {
-      return res.status(400).render('error', { message: 'Invalid collection.', error: {} });
+      return deny(req, res, 400, 'Invalid collection.', 'invalid_request');
     }
     const userRole = await userCollectionAccessAsync.getRoleForUser(req.user.id, collectionId);
     if (userRole && roleAtLeast(userRole, minRole)) return next();
-    res.status(403).render('error', { message: 'You do not have permission for this action.', error: {} });
+    return deny(req, res, 403, 'You do not have permission for this action.', 'forbidden');
   });
 }
 
 /** Require at least the given role on any collection the document belongs to */
 function requireDocumentRole(minRole) {
   return asyncHandler(async (req, res, next) => {
-    if (!req.isAuthenticated()) {
-      req.session.returnTo = req.originalUrl;
-      return res.redirect('/login');
-    }
+    if (!req.isAuthenticated()) return denyUnauthenticated(req, res);
     if (!isUsableAccount(req.user)) return endUnusableSession(req, res, next);
     if (req.user.role === 'admin') return next();
     if (req.user.access_all && minRole === 'viewer') return next();
     const docId = parseInt(req.params.id || req.params.documentId);
     if (isNaN(docId)) {
-      return res.status(400).render('error', { message: 'Invalid document.', error: {} });
+      return deny(req, res, 400, 'Invalid document.', 'invalid_request');
     }
     const hasRole = await userCollectionAccessAsync.hasRoleOnDocumentCollections(req.user.id, docId, minRole);
     if (hasRole) return next();
-    res.status(403).render('error', { message: 'You do not have permission for this action.', error: {} });
+    return deny(req, res, 403, 'You do not have permission for this action.', 'forbidden');
   });
 }
 
 /** Allow admins or users who manage at least one collection */
 const requireAdminOrManager = asyncHandler(async (req, res, next) => {
-  if (!req.isAuthenticated()) {
-    req.session.returnTo = req.originalUrl;
-    return res.redirect('/login');
-  }
+  if (!req.isAuthenticated()) return denyUnauthenticated(req, res);
   if (!isUsableAccount(req.user)) return endUnusableSession(req, res, next);
   if (req.user.role === 'admin') return next();
   const ids = await userCollectionAccessAsync.getManagerCollectionIds(req.user.id);
@@ -240,7 +273,7 @@ const requireAdminOrManager = asyncHandler(async (req, res, next) => {
     req.managedCollectionIds = ids;
     return next();
   }
-  res.status(403).render('error', { message: 'Admin or collection manager access required.', error: {} });
+  return deny(req, res, 403, 'Admin or collection manager access required.', 'forbidden');
 });
 
 // Shared shape consumed by the access-conditions builders and by the

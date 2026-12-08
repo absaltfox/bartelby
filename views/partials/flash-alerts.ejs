@@ -1,5 +1,6 @@
+<%# Live-region role per type: errors interrupt (`alert`), everything else is announced politely (`status`). A flash may name its own `role` when it is styled as an error but should not interrupt, like the header's one-time session notice (#122; docs/ui-template-standards.md "Feedback States"). %>
 <% if (typeof flashes !== 'undefined' && flashes && flashes.length > 0) { %>
   <% flashes.forEach(function(f) { %>
-    <div class="alert alert-<%= f.type %>"><%= f.message %></div>
+    <div class="alert alert-<%= f.type %>" role="<%= f.role || (f.type === 'error' ? 'alert' : 'status') %>"><%= f.message %></div>
   <% }) %>
 <% } %>

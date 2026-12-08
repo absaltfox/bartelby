@@ -1130,6 +1130,31 @@ Read it from the rendered `_csrf` field or the `<meta name="csrf-token">` tag
 at the moment you need it, and do not assert equality between tokens from
 different responses.
 
+Rules (#105, #122, #123):
+
+- **Never pass a `csrfToken` render option.** `res.locals.csrfToken`, set by
+  `ensureCsrfToken`, is the only source of the page token. A render option
+  overrides it, and the ones that existed (`req.csrfToken ? req.csrfToken() :
+  ''`) rendered an empty token because `req.csrfToken` does not exist here, so
+  every POST from those pages failed. `tests/unit/no-csrf-render-override.test.js`
+  fails on any `csrfToken:` property under `routes/`.
+- **What a failed check does depends on who asked.** A page form post is
+  redirected to `/` (never to `Referer`) with a one-time "Your session expired.
+  Please try again." notice that the shared header shows on the landing page
+  (see Feedback States). A background request gets HTTP 403 JSON
+  `{ "error": "...", "code": "csrf_invalid" }` and no redirect. Only the
+  response format differs; every request is checked the same way.
+- **A background request is defined once,** by `isBackgroundRequest` in
+  `utils/request-kind.js`: it carries an `X-CSRF-Token` header, or its
+  `Accept` header prefers JSON over HTML (`*/*` and a browser navigation count
+  as pages), or its path starts with `/api/`. The CSRF check, the auth guards
+  in `middleware/auth.js` (401/403/400 JSON with a `code`, and `returnTo`
+  stored only for page GETs), the `/uploads` proxy and the Express error
+  handler (`middleware/error-handler.js`) all use it. Do not add another
+  `/api/` path test for this purpose; a page script's `fetch` should send
+  `X-CSRF-Token` (mutations) or `Accept: application/json` so it is
+  recognised on any path.
+
 ## Shared Typeahead
 
 Entity, authority, transcript, and similar lookup fields should use the shared
@@ -1304,6 +1329,27 @@ Every async or background-driven page should expose:
 - retry path when practical
 
 Avoid pages that look stalled without any progress or explanatory copy.
+
+Session notice: when a form post fails the CSRF check, `middleware/csrf.js`
+stores "Your session expired. Please try again." in
+`req.session.sessionNotice`. `middleware/session-notice.js` hands it to the
+next rendered page as `res.locals.sessionNotice` and deletes it from the
+session, and `views/partials/header.ejs` renders it just inside `<main>`
+through `partials/flash-alerts` (error styling, `role="status"`). It therefore
+shows exactly once, on whatever page the user lands on, and never lingers to
+appear later on `/login`. `flash-alerts` sets `role="alert"` on error flashes
+and `role="status"` on the rest; a flash may name its own `role`.
+
+Save responses in page scripts: `res.ok` is not "saved". A followed redirect
+to the sign-in page is a 200 HTML response. Read save and download responses
+through `BartelbyFetchResult` (`public/js/fetch-result.js`, loaded in the
+shared head before page scripts): `readJson(res)` then `classify(res, body)`
+returns `{ ok, message }`. Success requires an OK, not-redirected, non-HTML
+response; a 401, a redirect, an HTML body or a 403 with `code: "csrf_invalid"`
+reads as an expired session, any other 403 as missing permission, anything
+else as "Could not save. Try again." On failure show the message, keep the
+user's input, and do not reload. A download also checks the expected content
+type (for example `application/zip`) before saving anything.
 
 ## Density and Hierarchy
 

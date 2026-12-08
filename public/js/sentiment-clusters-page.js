@@ -46,7 +46,11 @@
     // refreshes immediately rather than waiting out the interval.
     var errorBackoff = window.PollScheduler.createBackoff(10000, 120000);
     function poll() {
-      fetch('/admin/knowledge/sentiment/clusters/api/runs/' + runId)
+      // Accept JSON so a server error comes back as JSON, not the HTML error
+      // page (utils/request-kind.js `isBackgroundRequest`; review R-02).
+      fetch('/admin/knowledge/sentiment/clusters/api/runs/' + runId, {
+        headers: { 'Accept': 'application/json' }
+      })
         .then(function(r) { return r.json(); })
         .then(function(body) {
           errorBackoff.reset();

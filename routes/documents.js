@@ -366,8 +366,9 @@ router.get('/collections/:id/analytics', asyncHandler(async (req, res) => {
     sentimentSummary: sentimentPanel.summary,
     sentimentList: sentimentPanel.recent,
     sentimentHasMore: sentimentPanel.hasMore,
-    currentUser: req.user || null,
-    csrfToken: req.csrfToken ? req.csrfToken() : ''
+    currentUser: req.user || null
+    // No csrfToken option: res.locals.csrfToken is the only page token
+    // (docs/ui-template-standards.md "CSRF"; #105).
   });
 }));
 

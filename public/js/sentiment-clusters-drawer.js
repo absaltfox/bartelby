@@ -48,7 +48,11 @@
   }
 
   function fetchMembers() {
-    fetch('/admin/knowledge/sentiment/clusters/api/clusters/' + currentClusterId + '/members')
+    // Accept JSON so a server error comes back as JSON, not the HTML error
+    // page (utils/request-kind.js `isBackgroundRequest`; review R-02).
+    fetch('/admin/knowledge/sentiment/clusters/api/clusters/' + currentClusterId + '/members', {
+      headers: { 'Accept': 'application/json' }
+    })
       .then(function(r) {
         if (r.status === 404) {
           membersEl.innerHTML = '<li class="muted">This cluster no longer exists. Refresh the page.</li>';
@@ -67,7 +71,9 @@
   }
 
   function fetchLabels() {
-    fetch('/admin/knowledge/sentiment/labels.json')
+    fetch('/admin/knowledge/sentiment/labels.json', {
+      headers: { 'Accept': 'application/json' }
+    })
       .then(function(r) { return r.json(); })
       .then(function(data) {
         availableLabels = data.labels || [];

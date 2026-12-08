@@ -62,8 +62,9 @@ function baseLocals({ req, collection, activeKnowledgePage }) {
     isAdmin: req.user.role === 'admin',
     activePage: 'knowledge',
     activeKnowledgePage,
-    urlPrefix: urlPrefixFor(collection.id),
-    csrfToken: typeof req.csrfToken === 'function' ? req.csrfToken() : null
+    urlPrefix: urlPrefixFor(collection.id)
+    // No csrfToken option: res.locals.csrfToken is the only page token
+    // (docs/ui-template-standards.md "CSRF"; #105).
   };
 }
 

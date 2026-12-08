@@ -952,7 +952,8 @@ router.get('/merge', requireAdmin, asyncHandler(async (req, res) => {
       ...sourceAuthority,
       properties: parseJsonMaybe(sourceAuthority.properties)
     },
-    csrfToken: req.csrfToken ? req.csrfToken() : '',
+    // No csrfToken option: res.locals.csrfToken is the only page token
+    // (docs/ui-template-standards.md "CSRF"; #105).
     activeKnowledgePage: 'authorities',
     errorMessage: req.query.error || null
   });

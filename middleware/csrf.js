@@ -1,9 +1,11 @@
 'use strict';
 
 const crypto = require('crypto');
+const { isBackgroundRequest } = require('../utils/request-kind');
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const CSRF_SECRET_BYTES = 32;
+const SESSION_EXPIRED_NOTICE = 'Your session expired. Please try again.';
 
 // ── Why the emitted token is masked ─────────────────────────────────────────
 // The session holds one long-lived secret, but a *stable* secret rendered into
@@ -101,10 +103,21 @@ function validateCsrf(req, res, next) {
   }
 
   if (!valid) {
-    if (req.path.startsWith('/api/')) {
-      return res.status(403).json({ error: 'Invalid or missing CSRF token.' });
+    // Only the response format depends on who asked; the check itself is the
+    // same for every request (#122; docs/ui-template-standards.md "CSRF").
+    // Background requests get JSON a page script can read, because a redirect
+    // followed by fetch() looks like success.
+    if (isBackgroundRequest(req)) {
+      return res.status(403).json({
+        error: 'Invalid or missing CSRF token.',
+        code: 'csrf_invalid'
+      });
     }
-    req.session.authError = 'Your session expired. Please try again.';
+    // Pages go to '/' — never to Referer, which is attacker-controllable — with
+    // a one-time notice the shared header renders on the landing page
+    // (middleware/session-notice.js). Not `authError`: only /login reads that,
+    // so the message used to be invisible here and stale there.
+    req.session.sessionNotice = SESSION_EXPIRED_NOTICE;
     return res.redirect('/');
   }
 

@@ -7,6 +7,7 @@
   const resolvedIsAdmin = typeof isAdmin !== 'undefined' ? isAdmin : false;
   const resolvedIsManager = typeof isManager !== 'undefined' ? isManager : false;
   const resolvedCurrentUser = typeof currentUser !== 'undefined' ? currentUser : null;
+  const resolvedSessionNotice = typeof sessionNotice !== 'undefined' && sessionNotice ? sessionNotice : '';
   const resolvedUserInitial = resolvedCurrentUser
     ? String(resolvedCurrentUser.username || resolvedCurrentUser.email || '?').trim().charAt(0).toUpperCase()
     : '';
@@ -33,6 +34,8 @@
     // script. Keep it tiny and dependency-free for that reason.
   %>
   <script src="/js/poll-scheduler.js"></script>
+  <%# Shared reading of page scripts' save responses (#123); see public/js/fetch-result.js. %>
+  <script src="/js/fetch-result.js"></script>
 </head>
 <body>
   <header class="site-header">
@@ -92,3 +95,8 @@
     </div>
   </header>
   <main class="container">
+  <% if (resolvedSessionNotice) { %>
+    <%# One-time notice after a failed CSRF check (#122): set by middleware/csrf.js, handed over once by middleware/session-notice.js. Styled as an error (the user's work was not saved) but announced politely: it is already on screen at load. See docs/ui-template-standards.md "Feedback States". %>
+    <%- include('flash-alerts', { flashes: [{ type: 'error', role: 'status', message: resolvedSessionNotice }] }) %>
+  <% } %>
+
