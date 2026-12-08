@@ -14,6 +14,9 @@ const { allowsInsecureHttp, requiresSecureTransport } = require('./utils/transpo
 const { initializeSchema, settingsAsync, documentsAsync } = require('./database/db');
 const { passport, locals } = require('./middleware/auth');
 const { ensureCsrfToken, validateCsrf } = require('./middleware/csrf');
+const { sessionNotice } = require('./middleware/session-notice');
+const { errorHandler } = require('./middleware/error-handler');
+const { isBackgroundRequest } = require('./utils/request-kind');
 const { resolveApplicationSettings } = require('./utils/application-settings');
 const { parseProxyTrust } = require('./utils/proxy-trust');
 const { ipRateLimitKey, userOrIpRateLimitKey, pendingLoginOrIpRateLimitKey } = require('./utils/rate-limit');
@@ -522,6 +525,9 @@ app.use(validateCsrf);
 app.use(passport.initialize());
 app.use(passport.session());
 app.use(locals); // makes currentUser / isAdmin available in all templates
+// One-time "session expired" notice after a failed CSRF check (#122); the
+// shared header renders it (docs/ui-template-standards.md "Feedback States").
+app.use(sessionNotice);
 
 // ── General rate limiting (after Passport so req.isAuthenticated works) ───
 const generalLimiter = createLimiter({
@@ -703,7 +709,12 @@ app.get('/uploads/:filename', async (req, res) => {
 
     if (!canRead) {
       if (!req.isAuthenticated || !req.isAuthenticated()) {
-        req.session.returnTo = req.originalUrl;
+        // Same returnTo rule as the guards in middleware/auth.js (#123,
+        // FR4.2): only a page navigation is remembered, so an image or
+        // fetch() load never becomes the post-sign-in destination.
+        if (req.method === 'GET' && !isBackgroundRequest(req)) {
+          req.session.returnTo = req.originalUrl;
+        }
         return res.redirect('/login');
       }
       return res.status(403).end();
@@ -770,34 +781,8 @@ logBoot('Routes mounted');
 app.get('/healthz', (req, res) => res.status(200).send('ok'));
 
 // ── Error handling ─────────────────────────────────────────────────────────
-app.use((err, req, res, next) => {
-  const statusCode = Number.isInteger(err?.statusCode)
-    ? err.statusCode
-    : Number.isInteger(err?.status)
-      ? err.status
-      : 500;
-  const message = statusCode === 500
-    ? 'Something went wrong!'
-    : (err.message || 'Request failed.');
-  void logger.error('http', 'Unhandled Express error.', {
-    requestId: req.requestId || null,
-    method: req.method,
-    path: req.originalUrl,
-    statusCode,
-    contentType: req.headers['content-type'] || null,
-    userId: req.user ? req.user.id : null,
-    error: err.stack || err.message
-  });
-  if ((req.originalUrl || '').includes('/api/')) {
-    return res.status(statusCode).json({
-      error: message
-    });
-  }
-  res.status(statusCode).render('error', {
-    message,
-    error: process.env.NODE_ENV === 'development' ? err : {}
-  });
-});
+// JSON for background requests, the error page otherwise (FR6; see the module).
+app.use(errorHandler);
 
 app.use((req, res) => {
   res.status(404).render('error', { message: 'Page not found', error: {} });

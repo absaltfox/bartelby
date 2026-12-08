@@ -57,9 +57,23 @@
             headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
             body: JSON.stringify({ ids: ids, format: exportFormat.value })
           });
-          if (!res.ok) {
-            var err = await res.json();
-            throw new Error(err.error || 'Export failed');
+          // Download only a real ZIP (#123, FR5.2). An expired session used to
+          // come back as a followed redirect to the sign-in page, which was
+          // saved as export.zip. Classified through the shared helper
+          // (public/js/fetch-result.js; docs/ui-template-standards.md
+          // "Feedback States").
+          var fetchResult = window.BartelbyFetchResult;
+          var body = await fetchResult.readJson(res);
+          var result = fetchResult.classify(res, body);
+          if (!result.ok) {
+            // Session and permission causes use the shared wording; any other
+            // failure keeps the server's own explanation, as before.
+            throw new Error(result.message === fetchResult.MESSAGES.failed
+              ? (body && body.error) || 'Export failed.'
+              : result.message);
+          }
+          if (fetchResult.contentType(res).indexOf('application/zip') === -1) {
+            throw new Error('Export failed: the server did not send a ZIP file.');
           }
           var blob = await res.blob();
           var url = URL.createObjectURL(blob);

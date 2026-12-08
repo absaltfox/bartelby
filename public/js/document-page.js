@@ -372,6 +372,22 @@
     }
   });
 
+  // ── Save responses (#123) ─────────────────────────────────────────────────
+  // Read through the shared BartelbyFetchResult helper (public/js/fetch-result.js,
+  // loaded in the page head) so a redirected, HTML, 401 or 403 answer is never
+  // reported as saved (docs/ui-template-standards.md "Feedback States").
+  function readSaveResult(res) {
+    var helper = window.BartelbyFetchResult;
+    return helper.readJson(res).then(function(body) {
+      return helper.classify(res, body);
+    });
+  }
+
+  function saveFailedMessage() {
+    var helper = window.BartelbyFetchResult;
+    return helper ? helper.MESSAGES.failed : 'Could not save. Try again.';
+  }
+
   // ── Metadata save (AJAX) ───────────────────────────────────────────────────
   if (metadataForm) {
     metadataForm.addEventListener('submit', function(e) {
@@ -392,18 +408,23 @@
         },
         body: JSON.stringify(body)
       }).then(function(res) {
-        if (res.ok) {
-          status.textContent = 'Saved.';
-          unsavedMetadata = false;
-          if (!unsavedTranscript) detail.classList.remove('has-unsaved-changes');
-          refreshHistoryIfVisible();
-          // Reload to reflect changes in view mode
-          setTimeout(function() { window.location.reload(); }, 600);
-        } else {
-          status.textContent = 'Error saving.';
-        }
+        // `res.ok` alone is not "saved": an expired session used to come back
+        // as a followed redirect to the 200 sign-in page (#123). On failure
+        // keep the form as typed and do not reload.
+        return readSaveResult(res).then(function(result) {
+          if (result.ok) {
+            status.textContent = 'Saved.';
+            unsavedMetadata = false;
+            if (!unsavedTranscript) detail.classList.remove('has-unsaved-changes');
+            refreshHistoryIfVisible();
+            // Reload to reflect changes in view mode
+            setTimeout(function() { window.location.reload(); }, 600);
+          } else {
+            status.textContent = result.message;
+          }
+        });
       }).catch(function() {
-        status.textContent = 'Error saving.';
+        status.textContent = saveFailedMessage();
       });
     });
 
@@ -427,20 +448,28 @@
       status.textContent = 'Saving...';
       fetch('/documents/' + docId + '/transcripts/' + transcriptId + '/content', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
+        headers: {
+          'Content-Type': 'application/json',
+          'Accept': 'application/json',
+          'X-CSRF-Token': csrfToken
+        },
         body: JSON.stringify({ content: content })
       }).then(function(res) {
-        if (res.ok) {
-          status.textContent = 'Saved.';
-          unsavedTranscript = false;
-          if (!unsavedMetadata) detail.classList.remove('has-unsaved-changes');
-          refreshHistoryIfVisible();
-          setTimeout(function() { window.location.reload(); }, 500);
-        } else {
-          status.textContent = 'Error saving.';
-        }
+        // Same rule as the metadata save (#123): only a classified success
+        // counts; on failure the editor keeps its text and the page stays.
+        return readSaveResult(res).then(function(result) {
+          if (result.ok) {
+            status.textContent = 'Saved.';
+            unsavedTranscript = false;
+            if (!unsavedMetadata) detail.classList.remove('has-unsaved-changes');
+            refreshHistoryIfVisible();
+            setTimeout(function() { window.location.reload(); }, 500);
+          } else {
+            status.textContent = result.message;
+          }
+        });
       }).catch(function() {
-        status.textContent = 'Error saving.';
+        status.textContent = saveFailedMessage();
       });
     });
   }
