@@ -39,6 +39,29 @@
     });
   }
 
+  // Every collection panel on admin Collections. A panel missing from this list
+  // never opens, which is how the IIIF source panel stayed shut (#129); add any
+  // new panel here (docs/ui-template-standards.md "Collection panels").
+  function collectionPanelIds(collectionId) {
+    return ['edit-', 'preview-', 'access-', 'iiif-'].map(function(prefix) {
+      return prefix + collectionId;
+    });
+  }
+
+  // Tells page scripts (admin-iiif-status.js) when a panel opens or closes.
+  function announcePanelChange(panelId, open) {
+    if (typeof CustomEvent !== 'function' || typeof document.dispatchEvent !== 'function') return;
+    document.dispatchEvent(new CustomEvent('collection-panel-change', {
+      detail: { panelId: panelId, open: open }
+    }));
+  }
+
+  function setPanelOpen(panel, panelId, open) {
+    var wasOpen = !panel.classList.contains('is-hidden');
+    setHidden(panel, !open);
+    if (wasOpen !== open) announcePanelChange(panelId, open);
+  }
+
   function bindCollectionPanels() {
     document.querySelectorAll('.js-collection-toggle').forEach(function(btn) {
       btn.addEventListener('click', function() {
@@ -50,10 +73,10 @@
         if (!target) return;
 
         var isOpening = target.classList.contains('is-hidden');
-        ['edit-' + collectionId, 'preview-' + collectionId, 'access-' + collectionId].forEach(function(panelId) {
+        collectionPanelIds(collectionId).forEach(function(panelId) {
           var panel = document.getElementById(panelId);
           if (!panel) return;
-          setHidden(panel, panelId !== targetId || !isOpening);
+          setPanelOpen(panel, panelId, panelId === targetId && isOpening);
         });
         if (isOpening && targetId === 'preview-' + collectionId) {
           loadPreviewImages(target);
@@ -64,18 +87,21 @@
     // Differentiate hash intents so a redirect only opens the panel it means to:
     //   #access-<id>     → open the Access panel and scroll to it
     //   #preview-<id>    → open the Preview panel and scroll to it
+    //   #iiif-<id>       → open the IIIF source panel and scroll to it (the
+    //                      IIIF actions redirect here, #129)
     //   #collection-<id> → scroll to the collection row only (open no panel)
     // Previously any #collection-<id> opened the Access panel, which was wrong
     // for the Preview redirect and for queued-confirmation flows that want the
     // flash at the top of the page.
     var hash = window.location.hash || '';
-    var panelMatch = hash.match(/^#(access|preview)-(\d+)$/);
+    var panelMatch = hash.match(/^#(access|preview|iiif)-(\d+)$/);
     var rowMatch = hash.match(/^#collection-(\d+)$/);
     if (panelMatch) {
       var kind = panelMatch[1];
-      var panel = document.getElementById(kind + '-' + panelMatch[2]);
+      var panelId = kind + '-' + panelMatch[2];
+      var panel = document.getElementById(panelId);
       if (panel) {
-        panel.classList.remove('is-hidden');
+        setPanelOpen(panel, panelId, true);
         if (kind === 'preview') loadPreviewImages(panel);
         if (typeof panel.scrollIntoView === 'function') {
           panel.scrollIntoView({ behavior: 'smooth', block: 'start' });

@@ -599,9 +599,14 @@ function isCollectionBrowsePath(req) {
     && (req.path === '/' || req.path === '/collections' || req.path.startsWith('/collections/'));
 }
 
+// The IIIF image proxy is the /uploads proxy's sibling (both stream document
+// images after an access check), so it shares the anonymous image budget
+// (docs/development-principles.md "Guards must be symmetric"). HEAD counts as
+// well as GET on both prefixes: both routes answer HEAD, and an /iiif-images
+// HEAD still costs an upstream request (review R-01).
 function isUploadProxyPath(req) {
-  return req.method === 'GET'
-    && req.path.startsWith('/uploads/');
+  return (req.method === 'GET' || req.method === 'HEAD')
+    && (req.path.startsWith('/uploads/') || req.path.startsWith('/iiif-images/'));
 }
 
 function isScannerPath(req) {
@@ -740,6 +745,14 @@ app.get('/uploads/:filename', async (req, res) => {
     return res.status(500).end();
   }
 });
+
+// ── IIIF image proxy ─────────────────────────────────────────────────────────
+// Serves IIIF page images from our own origin so `img-src` above stays
+// `'self' data:` (#72; DEPLOY.md "IIIF images"). Registered directly on `app`
+// next to /uploads and, like it, decides access through the shared
+// buildAccessOpts helper (docs/development-principles.md "Guards must be
+// symmetric"; see routes/iiif-images.js).
+app.use('/iiif-images', require('./routes/iiif-images'));
 
 // ── Routes ─────────────────────────────────────────────────────────────────
 
@@ -903,5 +916,8 @@ module.exports = {
   initApp,
   validateProductionConfiguration,
   canonicalHostGuard,
-  getAllowedRequestHosts
+  getAllowedRequestHosts,
+  // Exported for the R-01 regression test: the limiter that uses it is skipped
+  // outside production, so the test checks the matcher itself.
+  isUploadProxyPath
 };

@@ -3,7 +3,7 @@ const express = require('express');
 const router = express.Router();
 const { documentsAsync, transcriptsAsync, annotationsAsync, documentCollectionsAsync, collectionsAsync, transcriptionJobsAsync, userCollectionAccessAsync, documentEventsAsync, settingsAsync, userApiKeysAsync, saveDatabase, collectionAnalyticsAsync, collectionTopicsAsync, documentTopicAssignmentsAsync, topicEvolutionAsync, topicHierarchyAsync, relationshipsAsync, loadSentimentEntityPanel } = require('../database/db');
 const { requireAuth, optionalAuth, requireDocumentRole } = require('../middleware/auth');
-const { normalizeDocumentAssets, normalizeDocumentAssetsForDelivery, normalizeCollectionAssetsForDelivery } = require('../utils/document-assets');
+const { normalizeDocumentAssets, normalizeDocumentAssetsForDelivery, normalizeDocumentAssetsForListDelivery, normalizeCollectionAssetsForDelivery } = require('../utils/document-assets');
 const { asyncHandler } = require('../utils/async-handler');
 const { safeLocalPath } = require('../utils/safe-redirect');
 const { aiTranscriptionLimiter } = require('../utils/rate-limiters');
@@ -256,7 +256,8 @@ router.get('/collections/:id', asyncHandler(async (req, res) => {
       ? timedCollectionRead(req, 'collections.detail.analytics', scopedCollectionId, () => collectionAnalyticsAsync.getLatest(parseInt(collectionId, 10)))
       : Promise.resolve(null)
   ]);
-  const docs = await Promise.all(rows.map(normalizeDocumentAssetsForDelivery));
+  // List thumbnails: IIIF page 1 goes through the proxy at thumb size (#72).
+  const docs = await Promise.all(rows.map(normalizeDocumentAssetsForListDelivery));
   const totalPages = Math.ceil(totalCount / limit);
 
   // Normalized locations for filter dropdown

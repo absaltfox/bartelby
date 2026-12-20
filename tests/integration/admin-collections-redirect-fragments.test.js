@@ -114,4 +114,33 @@ describe('admin-collections redirect fragments (issue #56)', () => {
     expect(page.text).toMatch(/name="returnTo" value="\/admin\/collections"/);
     expect(page.text).not.toMatch(new RegExp(`returnTo" value="/admin/collections#collection-${collectionId}"`));
   });
+
+  // #129 / FR7: the IIIF actions land on the open IIIF panel.
+  it('IIIF connect redirects to the #iiif- fragment', async () => {
+    const res = await agent
+      .post(`/admin/collections/${collectionId}/iiif/connect`)
+      .type('form')
+      .send({ collection_identifier: 'fragmenttest', api_key: 'fragment-secret-key', _csrf: await csrf() });
+    expect(res.status).toBe(302);
+    expect(res.headers.location).toBe(`/admin/collections?saved=1#iiif-${collectionId}`);
+  });
+
+  // #129 / FR8: the panel carries the live-status hooks and the poll URLs, in
+  // a JSON block, and never the source's api key.
+  it('renders the IIIF panel status hooks and the status config block', async () => {
+    const [source] = await db.iiifSourcesAsync.getByCollectionId(collectionId);
+    const page = await agent.get('/admin/collections');
+    expect(page.status).toBe(200);
+    expect(page.text).toContain(`data-iiif-source-id="${source.id}" data-iiif-status="queued"`);
+    expect(page.text).toContain('data-testid="iiif-source-status"');
+    expect(page.text).toMatch(/class="inline-form is-hidden"\s+data-iiif-resync-form/);
+    const config = page.text.match(/<script id="iiif-status-config" type="application\/json">([^<]*)<\/script>/);
+    expect(config).not.toBeNull();
+    expect(JSON.parse(config[1]).sources[source.id]).toEqual({
+      collectionId,
+      statusUrl: `/admin/collections/${collectionId}/iiif/${source.id}/status`,
+      resyncUrl: `/admin/collections/${collectionId}/iiif/${source.id}/resync`
+    });
+    expect(page.text).not.toContain('fragment-secret-key');
+  });
 });

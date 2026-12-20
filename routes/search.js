@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { transcriptsAsync, documentsAsync, collectionsAsync, graphAccess } = require('../database/db');
 const { requireAuth } = require('../middleware/auth');
-const { normalizeCollectionAssets, normalizeDocumentAssets, normalizeCollectionAssetsForDelivery, normalizeDocumentAssetsForDelivery } = require('../utils/document-assets');
+const { normalizeCollectionAssets, normalizeDocumentAssets, normalizeCollectionAssetsForDelivery, normalizeDocumentAssetsForListDelivery } = require('../utils/document-assets');
 const { asyncHandler } = require('../utils/async-handler');
 
 router.use(requireAuth);
@@ -105,7 +105,8 @@ router.get('/advanced', asyncHandler(async (req, res) => {
 
   try {
     const advanced = await documentsAsync.searchAdvanced(limit, offset, opts, filters);
-    results = await Promise.all(advanced.rows.map(normalizeDocumentAssetsForDelivery));
+    // List thumbnails: IIIF page 1 goes through the proxy at thumb size (#72).
+    results = await Promise.all(advanced.rows.map(normalizeDocumentAssetsForListDelivery));
     totalCount = advanced.totalCount;
   } catch (err) {
     console.error('Advanced search error:', err);

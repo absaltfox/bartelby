@@ -13,7 +13,7 @@ const {
   settingsAsync
 } = require('../database/db');
 const { requireAdminOrManager, requireCollectionRole } = require('../middleware/auth');
-const { normalizeDocumentAssets, normalizeCollectionAssets, normalizeDocumentAssetsForDelivery, normalizeCollectionAssetsForDelivery } = require('../utils/document-assets');
+const { normalizeDocumentAssets, normalizeCollectionAssets, normalizeDocumentAssetsForListDelivery, normalizeCollectionAssetsForDelivery } = require('../utils/document-assets');
 const { asyncHandler } = require('../utils/async-handler');
 const audit = require('../utils/audit-log');
 const PAGE_SIZE = 50;
@@ -134,7 +134,8 @@ router.get('/collections/:collectionId/documents', requireCollectionRole('manage
     documentsAsync.getCountByCollectionId(collectionId),
     documentsAsync.getByCollectionId(collectionId, limit, offset)
   ]);
-  const docs = await Promise.all(docsRaw.map(normalizeDocumentAssetsForDelivery));
+  // List thumbnails: IIIF page 1 goes through the proxy at thumb size (#72).
+  const docs = await Promise.all(docsRaw.map(normalizeDocumentAssetsForListDelivery));
 
   const totalPages = Math.ceil(totalCount / limit);
 

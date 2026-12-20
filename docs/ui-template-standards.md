@@ -786,6 +786,70 @@ Disallowed patterns:
 - repeating the same dropdown or polling setup in multiple templates
 - inline `onclick`, `onchange`, or `onerror` handlers
 
+### Collection panels
+
+Each row on admin Collections has disclosure panels opened by
+`.js-collection-toggle` buttons (`data-target`, `data-collection-id`), bound
+by `public/js/confirm-actions.js`: Edit (`edit-<id>`), Preview Image
+(`preview-<id>`), Access (`access-<id>`) and IIIF source (`iiif-<id>`).
+Opening one closes the row's others; activating its button again, or a
+Cancel button with the same `data-target`, closes it.
+
+- The panel list lives in `collectionPanelIds()` in `confirm-actions.js`. A
+  panel left out of it never opens, which is how the IIIF source panel stayed
+  shut (#129); add any new panel there and to
+  `tests/unit/collection-panel-hash-routing.test.js`.
+- Hash links open a panel on load: `#access-<id>`, `#preview-<id>` and
+  `#iiif-<id>` open that panel and scroll to it; `#collection-<id>` only
+  scrolls to the row. Route redirects pick the fragment of the panel the
+  action came from; the IIIF connect, re-sync and transcribe actions return
+  to `#iiif-<id>`.
+- Each time a panel opens or closes, `confirm-actions.js` dispatches
+  `collection-panel-change` on `document`, with
+  `detail: { panelId, open }`. Page scripts that only work while a panel is
+  open listen for it rather than watching classes:
+  `public/js/admin-iiif-status.js` polls IIIF import status only while an
+  `iiif-<id>` panel is open (through `PollScheduler`, § Polling), with its
+  poll URLs in the page's `#iiif-status-config` JSON block.
+
+### Image fallbacks
+
+`public/js/image-fallbacks.js` (loaded by the footer) handles every image that
+fails to load. Pick the attribute by what the page should show:
+
+- `data-fallback-message="…"`: the image's container is replaced by
+  `<div class="no-image">…</div>` holding the message. This applies whether or
+  not the image also has `data-hide-on-image-error`. Use it where a missing
+  image needs saying, such as the document reader's "Image not available".
+- `data-hide-on-image-error` alone: the image is hidden. Use it for list
+  thumbnails whose absence needs no explanation.
+
+The message is written with `textContent`, never as markup. The listener runs
+in the capture phase, so it also covers images whose `data-src` is swapped in
+later (the reader's later pages). Because the script loads from the footer,
+it also sweeps at start-up for images that already failed (`complete`, with
+`naturalWidth === 0` and a non-empty `src`). Never use an inline `onerror`
+handler for this.
+
+### IIIF page images
+
+IIIF page images are never hot-linked. A document page stored as a URL on the
+`UBC_OC_IMAGE_BASE` origin is rendered as the Bartelby proxy URL
+`/iiif-images/<documentId>/<page>`, which streams the image after the same
+access check as `/uploads` (DEPLOY.md "IIIF images"). This keeps the CSP
+`img-src` at `'self' data:` and keeps readers' browsers off the IIIF host.
+
+- Routes never build these URLs by hand: they pass documents through
+  `normalizeDocumentAssetsForDelivery` (full size, the document reader and
+  previews) or `normalizeDocumentAssetsForListDelivery` (page 1 as a
+  thumbnail, every list page), and collections through
+  `normalizeCollectionAssetsForDelivery`, all in `utils/document-assets.js`.
+- List pages ask for `?size=thumb`, a 400-pixel-wide IIIF derivative.
+- `/uploads` images are delivered exactly as before.
+- A new page that shows a document image must go through one of these
+  normalizers; `tests/integration/iiif-image-delivery.test.js` checks that no
+  page response carries the upstream origin.
+
 ## Inline Styles
 
 Inline `style=""` usage should be rare.
@@ -1338,7 +1402,8 @@ Minimum requirements:
 
 Image behavior:
 
-- decorative fallback behavior should not rely on inline handlers
+- decorative fallback behavior should not rely on inline handlers (see
+  § Image fallbacks)
 - meaningful images need useful alt text
 - purely decorative thumbnails may use empty alt text
 

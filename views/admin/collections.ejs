@@ -150,7 +150,7 @@
                 <button type="submit" class="btn-secondary btn-sm">Backfill titles</button>
               </form>
               <a href="/manage/collections/<%= c.id %>/knowledge" class="btn-secondary btn-sm">Knowledge &rarr;</a>
-              <button type="button" class="btn-secondary btn-sm js-collection-toggle" data-target="iiif-<%= c.id %>" data-collection-id="<%= c.id %>">IIIF source<% if (c.iiifSources && c.iiifSources.length) { %> (<%= c.iiifSources.length %>)<% } %></button>
+              <button type="button" class="btn-secondary btn-sm js-collection-toggle" data-target="iiif-<%= c.id %>" data-collection-id="<%= c.id %>" data-testid="collection-iiif-toggle">IIIF source<% if (c.iiifSources && c.iiifSources.length) { %> (<%= c.iiifSources.length %>)<% } %></button>
               <button type="button" class="btn-secondary btn-sm js-collection-toggle" data-target="edit-<%= c.id %>" data-collection-id="<%= c.id %>">Edit</button>
               <button type="button" class="btn-secondary btn-sm js-collection-toggle" data-target="preview-<%= c.id %>" data-collection-id="<%= c.id %>">Preview Image</button>
               <% if (!c.is_public && !c.is_world_public) { %>
@@ -164,44 +164,47 @@
             </div>
           </div>
 
-          <!-- IIIF source panel -->
-          <div id="iiif-<%= c.id %>" class="collection-edit-form is-hidden">
+          <!-- IIIF source panel. public/js/admin-iiif-status.js keeps the
+               status, count, Re-sync and transcribe controls current while a
+               source is queued or running, through the data-iiif-* hooks
+               below (#129, FR8). Re-sync and transcribe are always rendered
+               and hidden until they apply, so the script can show them. -->
+          <div id="iiif-<%= c.id %>" class="collection-edit-form is-hidden" data-testid="collection-iiif-panel">
             <% var iiifImported = (c.iiifSources || []).reduce(function (n, s) { return n + (s.manifests_imported || 0); }, 0); %>
             <% if (c.iiifSources && c.iiifSources.length) { %>
               <h4>Connected sources</h4>
               <ul class="iiif-source-list">
                 <% c.iiifSources.forEach(function (s) { %>
-                  <li class="iiif-source-item">
+                  <li class="iiif-source-item" data-iiif-source-id="<%= s.id %>" data-iiif-status="<%= s.status %>">
                     <div class="iiif-source-head">
                       <strong><%= s.label || s.collection_identifier || ('Source #' + s.id) %></strong>
-                      <span class="iiif-source-status iiif-source-status-<%= s.status %>"><%= s.status %></span>
-                      <span class="muted"><%= s.manifests_imported %> of <%= s.manifests_total %> imported</span>
+                      <span class="iiif-source-status iiif-source-status-<%= s.status %>" data-iiif-status-badge data-testid="iiif-source-status"><%= s.status %></span>
+                      <span class="muted" data-iiif-status-count data-testid="iiif-source-count"><%= s.manifests_imported %> of <%= s.manifests_total %> imported</span>
                     </div>
                     <% if (s.error) { %><p class="field-hint iiif-source-error">Error: <%= s.error %></p><% } %>
-                    <% if (s.status === 'done' || s.status === 'failed') { %>
-                      <form method="POST" action="/admin/collections/<%= c.id %>/iiif/<%= s.id %>/resync" class="inline-form"
-                            data-confirm-message="Re-sync &quot;<%= s.label || s.collection_identifier %>&quot;? Already-imported items are skipped (no duplicates).">
-                        <input type="hidden" name="_csrf" value="<%= csrfToken %>">
-                        <button type="submit" class="btn-secondary btn-sm">Re-sync</button>
-                      </form>
-                    <% } %>
+                    <form method="POST" action="/admin/collections/<%= c.id %>/iiif/<%= s.id %>/resync" class="inline-form<%= (s.status === 'done' || s.status === 'failed') ? '' : ' is-hidden' %>"
+                          data-iiif-resync-form
+                          data-confirm-message="Re-sync &quot;<%= s.label || s.collection_identifier %>&quot;? Already-imported items are skipped (no duplicates).">
+                      <input type="hidden" name="_csrf" value="<%= csrfToken %>">
+                      <button type="submit" class="btn-secondary btn-sm" data-testid="iiif-source-resync">Re-sync</button>
+                    </form>
                   </li>
                 <% }); %>
               </ul>
-              <% if (iiifImported > 0) { %>
-                <form method="POST" action="/admin/collections/<%= c.id %>/iiif/transcribe" class="inline-form"
-                      data-confirm-message="Queue AI transcription for IIIF documents in &quot;<%= c.name %>&quot; that don't already have a machine transcript?">
-                  <input type="hidden" name="_csrf" value="<%= csrfToken %>">
-                  <button type="submit" class="btn-secondary btn-sm">Transcribe imported documents</button>
-                </form>
-                <p class="field-hint">Imported documents keep the library's own transcription; this queues an AI transcript alongside it for comparison. Uses the system default provider and batches when supported.</p>
-              <% } %>
+              <form method="POST" action="/admin/collections/<%= c.id %>/iiif/transcribe" class="inline-form<%= iiifImported > 0 ? '' : ' is-hidden' %>"
+                    data-iiif-transcribe
+                    data-confirm-message="Queue AI transcription for IIIF documents in &quot;<%= c.name %>&quot; that don't already have a machine transcript?">
+                <input type="hidden" name="_csrf" value="<%= csrfToken %>">
+                <button type="submit" class="btn-secondary btn-sm" data-testid="iiif-transcribe">Transcribe imported documents</button>
+              </form>
+              <p class="field-hint<%= iiifImported > 0 ? '' : ' is-hidden' %>" data-iiif-transcribe>Imported documents keep the library's own transcription; this queues an AI transcript alongside it for comparison. Uses the system default provider and batches when supported.</p>
+              <p class="field-hint is-hidden" data-iiif-status-paused data-testid="iiif-status-paused" role="status">Status updates paused. Reload to refresh.</p>
             <% } else { %>
               <p class="field-hint">No IIIF source connected. Connect a UBC Open Collections collection to import its letters as remote references (images stay hosted by the library).</p>
             <% } %>
 
             <h4>Connect a UBC Open Collections source</h4>
-            <form method="POST" action="/admin/collections/<%= c.id %>/iiif/connect">
+            <form method="POST" action="/admin/collections/<%= c.id %>/iiif/connect" data-testid="iiif-connect-form">
               <input type="hidden" name="_csrf" value="<%= csrfToken %>">
               <div class="form-group">
                 <label for="iiif-ident-<%= c.id %>">UBC collection identifier *</label>
@@ -225,7 +228,7 @@
               </div>
               <div class="form-actions">
                 <button type="submit" class="btn-primary btn-sm">Connect &amp; queue sync</button>
-                <button type="button" class="btn-secondary btn-sm js-collection-toggle" data-target="iiif-<%= c.id %>" data-collection-id="<%= c.id %>">Cancel</button>
+                <button type="button" class="btn-secondary btn-sm js-collection-toggle" data-target="iiif-<%= c.id %>" data-collection-id="<%= c.id %>" data-testid="collection-iiif-cancel">Cancel</button>
               </div>
             </form>
           </div>
@@ -414,4 +417,21 @@
   <% } %>
 </div>
 <%- include('../partials/confirm-modal') %>
+<%
+  // Status poll URLs for public/js/admin-iiif-status.js, one entry per IIIF
+  // source (#129, FR8.3). The status endpoint is admin-only and returns no
+  // api key (routes/admin-collections.js).
+  var iiifStatusSources = {};
+  allCollections.forEach(function (c) {
+    (c.iiifSources || []).forEach(function (s) {
+      iiifStatusSources[s.id] = {
+        collectionId: c.id,
+        statusUrl: '/admin/collections/' + c.id + '/iiif/' + s.id + '/status',
+        resyncUrl: '/admin/collections/' + c.id + '/iiif/' + s.id + '/resync'
+      };
+    });
+  });
+%>
+<script id="iiif-status-config" type="application/json"><%- JSON.stringify({ sources: iiifStatusSources }).replace(/</g, '\\u003c') %></script>
+<script src="/js/admin-iiif-status.js"></script>
 <%- include('../partials/footer') %>

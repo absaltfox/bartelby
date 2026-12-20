@@ -182,6 +182,34 @@ S3-compatible adapters may also implement optional `getPresignedUploadUrl()` so
 already-authorized image thumbnails can be delivered through short-lived signed
 object URLs instead of the protected `/uploads/:filename` proxy.
 
+### IIIF Image Proxy
+
+Documents imported over IIIF keep their page images on the library's IIIF
+server; Bartelby stores only the URLs. `GET|HEAD /iiif-images/:documentId/:page`
+(`routes/iiif-images.js`, with the helpers and streaming core in
+`utils/iiif-image-proxy.js`) serves them from Bartelby's own origin, so the
+Content-Security-Policy `img-src` stays `'self' data:`.
+
+- It is registered directly on `app` beside `/uploads/:filename` and decides
+  access the same way, through `buildAccessOpts` and
+  `documentsAsync.canAccess`, before any upstream request.
+- It fetches only the URL stored for that document page, and only when it is
+  on the `UBC_OC_IMAGE_BASE` origin; `?size=thumb` asks the IIIF server for a
+  400-wide derivative.
+- It streams the body without buffering, under per-process limits (15 s, 25
+  MB, 8 concurrent fetches); DEPLOY.md "IIIF images" has the details. It asks
+  the IIIF server for an unencoded body (`Accept-Encoding: identity`); if the
+  server compresses anyway, the proxy sends the decoded bytes without a
+  `Content-Length` and the 25 MB limit counts the decoded bytes.
+- Anonymous requests share one image rate limit with `/uploads/`
+  (`anonymousUploadLimiter` in `server.js`, production only): `GET` and `HEAD`
+  to either prefix count against the same budget, because both routes answer
+  `HEAD` and an `/iiif-images` `HEAD` still costs an upstream request
+  (docs/development-principles.md "Guards must be symmetric").
+- Pages never render the upstream URL: `utils/document-assets.js` rewrites
+  stored IIIF page URLs to proxy URLs on delivery
+  (docs/ui-template-standards.md "IIIF page images").
+
 ### Python Runtime
 
 - BERTopic uses a project-local Python virtualenv when available

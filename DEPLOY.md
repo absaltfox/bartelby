@@ -311,6 +311,7 @@ If using Cloudflare DNS for your domain, set the proxy status to **DNS only** (g
   is enabled.
 - **Turso** stores all application data (documents, transcripts, users, settings, jobs)
 - **R2** stores uploaded document images, served back through the app's `/uploads/:filename` proxy route
+- **IIIF page images** stay on the library's IIIF server and are served back through the app's `/iiif-images/<documentId>/<page>` proxy route (see "IIIF images" under Operations)
 
 ---
 
@@ -531,6 +532,39 @@ Pre-merge work on this baseline:
   because the pdfjs-dist fallback is vulnerable to malicious-PDF JS
   execution (GHSA-wgrm-67xf-hhpq). The provided `Dockerfile` installs
   `poppler-utils`; verify this if you maintain a fork of the image.
+
+### IIIF images
+
+Documents imported from UBC Open Collections store their page images as IIIF
+Image API URLs; the images stay on the library's server. Browsers never load
+them from there. The web role serves them through its own
+`/iiif-images/<documentId>/<page>` route, the IIIF counterpart of the
+`/uploads/:filename` proxy, after the same access check (#72).
+
+- **One image origin.** `UBC_OC_IMAGE_BASE` (default
+  `https://iiif.library.ubc.ca`) is the only origin the proxy fetches from, and
+  the importer builds page URLs on it. The proxy compares scheme, host and port
+  exactly, and only fetches the URL stored for the requested document page;
+  no request parameter names a URL. If you change the setting, pages stored on
+  the old origin are no longer shown until their source is re-synced: the
+  proxy refuses them with 404, the security policy blocks them, and pages show
+  the image fallback instead.
+- **Limits, per web process.** 15 seconds for the upstream to send headers,
+  and 15 seconds for any stall mid-body; at most 25 MB per image
+  (`IIIF_MAX_IMAGE_BYTES`, shared with transcription); at most 8 upstream
+  fetches at once, with a further request waiting up to 15 seconds for a free
+  slot before it gets `503` with `Retry-After: 5`. Only `image/jpeg`,
+  `image/png`, `image/webp` and `image/gif` are passed on, with
+  `X-Content-Type-Options: nosniff`; a redirect, another type or an upstream
+  error answers `502`. Nothing is cached on the server; browsers keep each
+  image for 24 hours (`Cache-Control: private, max-age=86400`, as `/uploads`).
+- **Security policy.** Because of the proxy, the Content-Security-Policy
+  `img-src` stays `'self' data:`, plus the S3 endpoint and bucket origins when
+  `STORAGE_DRIVER=s3` (for presigned thumbnails). Never add the IIIF host, a
+  wildcard or a bare `https:` to it.
+- **Network.** Web machines need outbound HTTPS to the `UBC_OC_IMAGE_BASE`
+  host. Server-side transcription still fetches IIIF images directly from the
+  worker.
 
 ### Updating
 

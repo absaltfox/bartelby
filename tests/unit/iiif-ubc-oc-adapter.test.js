@@ -47,6 +47,44 @@ describe('ubc-oc: buildItemImageUrl (verified working pattern, not the manifest 
   });
 });
 
+// #72 / FR4.1: the importer builds page image URLs on UBC_OC_IMAGE_BASE, the
+// same origin the image proxy allows, instead of a hard-coded host.
+describe('ubc-oc: image origin follows UBC_OC_IMAGE_BASE', () => {
+  function loadAdapter(imageBase) {
+    let adapter;
+    const previous = process.env.UBC_OC_IMAGE_BASE;
+    if (imageBase === undefined) delete process.env.UBC_OC_IMAGE_BASE;
+    else process.env.UBC_OC_IMAGE_BASE = imageBase;
+    jest.isolateModules(() => {
+      adapter = require('../../utils/iiif/sources/ubc-oc');
+    });
+    if (previous === undefined) delete process.env.UBC_OC_IMAGE_BASE;
+    else process.env.UBC_OC_IMAGE_BASE = previous;
+    return adapter;
+  }
+
+  it('uses the configured image base for page image URLs', () => {
+    const adapter = loadAdapter('http://127.0.0.1:45678/');
+    expect(adapter.buildItemImageUrl('royalfisk', '1.0040134', 2, '2000,')).toBe(
+      'http://127.0.0.1:45678/image/cdm.royalfisk.1-0040134.0002/full/2000,/0/default.jpg'
+    );
+    expect(adapter.buildItemImageServiceBase('royalfisk', '1.0040134', 0)).toBe(
+      'http://127.0.0.1:45678/image/cdm.royalfisk.1-0040134.0000'
+    );
+    // The manifest (presentation) host is unchanged.
+    expect(adapter.itemIdToManifestUrl('bcedu', '1.0362307')).toBe(
+      'https://iiif.library.ubc.ca/presentation/cdm.bcedu.1-0362307.0000/manifest'
+    );
+  });
+
+  it('builds unchanged URLs when the setting is not set', () => {
+    const adapter = loadAdapter(undefined);
+    expect(adapter.buildItemImageUrl('royalfisk', '1.0040134', 0, '2000,')).toBe(
+      'https://iiif.library.ubc.ca/image/cdm.royalfisk.1-0040134.0000/full/2000,/0/default.jpg'
+    );
+  });
+});
+
 describe('ubc-oc: cleanFullText', () => {
   it('converts <br> to newlines and strips tags, keeping [sic] and sup contents', () => {
     const raw = 'Victoria V.I. 23. 1862<br>\nDear Sir <br>Rice 6&frac12; to 8<sup>c </sup><br>';

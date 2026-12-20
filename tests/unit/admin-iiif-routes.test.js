@@ -52,7 +52,8 @@ describe('admin IIIF routes', () => {
       .type('form').send({ collection_identifier: 'royalfisk', api_key: 'k', image_size: '2000,' });
     expect(resp.status).toBe(302);
     expect(resp.headers.location).toContain('saved=1');
-    expect(resp.headers.location).toContain('#collection-1');
+    // #129 / FR7: return to the open IIIF panel, not the collection row.
+    expect(resp.headers.location).toBe('/admin/collections?saved=1#iiif-1');
     expect(dbMock.iiifSourcesAsync.create).toHaveBeenCalledWith(expect.objectContaining({
       collection_id: 1, source_type: 'ubc_oc', collection_identifier: 'royalfisk', api_key: 'k', created_by: 7
     }));
@@ -108,5 +109,55 @@ describe('admin IIIF routes', () => {
     const resp = await request(app).post('/admin/collections/1/iiif/transcribe');
     expect(resp.headers.location).toContain('error=');
     expect(enqueueMock).not.toHaveBeenCalled();
+  });
+
+  // #129 / FR7: every IIIF action, on success or on an error, lands on the
+  // open IIIF panel (#iiif-<id>) and keeps its query.
+  describe('redirects return to the IIIF panel', () => {
+    test('resync on success', async () => {
+      const app = buildApp();
+      const resp = await request(app).post('/admin/collections/1/iiif/5/resync');
+      expect(resp.headers.location).toBe('/admin/collections?saved=1#iiif-1');
+    });
+
+    test('resync of an unknown or foreign source', async () => {
+      const app = buildApp({ source: { id: 5, collection_id: 999 } });
+      const resp = await request(app).post('/admin/collections/1/iiif/5/resync');
+      expect(resp.headers.location).toBe('/admin/collections?error=IIIF+source+not+found#iiif-1');
+    });
+
+    test('transcribe on success keeps the queued query', async () => {
+      const app = buildApp();
+      const resp = await request(app).post('/admin/collections/1/iiif/transcribe');
+      expect(resp.headers.location)
+        .toBe('/admin/collections?saved=1&queuedMode=iiif-transcribe&queuedCount=3#iiif-1');
+    });
+
+    test('transcribe without a default provider', async () => {
+      const app = buildApp({ defaultProvider: null });
+      const resp = await request(app).post('/admin/collections/1/iiif/transcribe');
+      expect(resp.headers.location).toMatch(/^\/admin\/collections\?error=[^#]+#iiif-1$/);
+    });
+
+    test('transcribe when enqueueing throws', async () => {
+      const app = buildApp();
+      enqueueMock.mockImplementationOnce(async () => { throw new Error('queue down'); });
+      const resp = await request(app).post('/admin/collections/1/iiif/transcribe');
+      expect(resp.headers.location).toBe('/admin/collections?error=queue%20down#iiif-1');
+    });
+
+    test('connect without an identifier', async () => {
+      const app = buildApp();
+      const resp = await request(app).post('/admin/collections/1/iiif/connect').type('form').send({});
+      expect(resp.headers.location).toMatch(/^\/admin\/collections\?error=[^#]+#iiif-1$/);
+    });
+
+    test('connect when creating the source throws', async () => {
+      const app = buildApp();
+      dbMock.iiifSourcesAsync.create.mockImplementationOnce(async () => { throw new Error('duplicate'); });
+      const resp = await request(app).post('/admin/collections/1/iiif/connect')
+        .type('form').send({ collection_identifier: 'royalfisk' });
+      expect(resp.headers.location).toBe('/admin/collections?error=duplicate#iiif-1');
+    });
   });
 });

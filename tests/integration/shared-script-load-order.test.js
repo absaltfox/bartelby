@@ -107,10 +107,34 @@ describe('shared script load order', () => {
       .filter((name) => fs.readFileSync(path.join(jsDir, name), 'utf8').includes('PollScheduler'));
 
     expect(consumers.sort()).toEqual([
+      'admin-iiif-status.js',
       'document-page.js',
       'jobs-page.js',
       'sentiment-clusters-page.js'
     ]);
+  });
+
+  // admin-iiif-status.js (#129) polls IIIF import status through the shared
+  // scheduler on admin Collections.
+  it('loads the shared scheduler before the IIIF status script on admin Collections', async () => {
+    await db.usersAsync.create({
+      username: 'script_order_admin',
+      email: 'script-order-admin@example.com',
+      passwordHash: bcrypt.hashSync('password123!', 4),
+      role: 'admin',
+      status: 'active',
+      accessAll: false,
+      canUseSystemApiKeys: false
+    });
+    const agent = request.agent(app);
+    await login(agent, 'script_order_admin');
+
+    const res = await agent.get('/admin/collections');
+    expect(res.status).toBe(200);
+
+    const order = scriptOrder(res.text);
+    expect(order).toContain('/js/admin-iiif-status.js');
+    expect(order.indexOf(SHARED_SCRIPT)).toBeLessThan(order.indexOf('/js/admin-iiif-status.js'));
   });
 
   it('loads the shared scheduler before the document page script', async () => {
