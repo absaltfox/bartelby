@@ -127,9 +127,132 @@ async function seedPublicReaderBrowserFixture() {
   );
 }
 
+// The manage knowledge workbench as a collection manager (#125, #126; B2
+// Build and Test). Creating any user ends the /setup bootstrap (it only runs
+// while the user table is empty), so the administrator curator-smoke.spec.js
+// signs in as is seeded here too, with the same credentials it uses.
+async function seedManageKnowledgeBrowserFixture() {
+  const bcrypt = require('bcryptjs');
+  const db = require('../../database/db');
+
+  await db.usersAsync.create({
+    username: 'playwrightadmin',
+    email: 'playwrightadmin@example.com',
+    passwordHash: bcrypt.hashSync('pw-abcdefgh99!', 4),
+    role: 'admin',
+    status: 'active',
+    accessAll: true,
+    canUseSystemApiKeys: false
+  });
+
+  const collectionId = await db.collectionsAsync.create({
+    name: 'Playwright Manage Collection',
+    description: 'Collection-scoped knowledge workbench fixture',
+    is_public: false,
+    is_world_public: false,
+    allow_export: false,
+    auto_group_pages: false,
+    createdBy: null
+  });
+  const documentId = await db.documentsAsync.create({
+    title: 'Playwright Manage Document',
+    date_created: null,
+    description: null,
+    image_path: null,
+    metadata: {}
+  });
+  await db.documentCollectionsAsync.add(documentId, collectionId);
+  const transcriptId = await db.transcriptsAsync.create({
+    document_id: documentId,
+    content: 'Playwright Manage Archivist wrote to the keeper of the playwright manage lighthouse.',
+    transcriber: 'Playwright Test',
+    notes: null
+  });
+
+  async function cite(entityId, status, passage) {
+    return db.citationsAsync.create({
+      entity_id: entityId,
+      relationship_id: null,
+      date_expression_id: null,
+      transcript_id: transcriptId,
+      document_id: documentId,
+      passage_start: 0,
+      passage_end: 26,
+      passage_text: passage,
+      extraction_method: 'llm_auto',
+      confidence: 0.7,
+      approval_status: status
+    });
+  }
+
+  async function entity(name) {
+    return db.entitiesAsync.create({
+      entity_type: 'person',
+      canonical_name: name,
+      description: null,
+      properties: {},
+      authority_id: null
+    });
+  }
+
+  // Pending review cards: each browser project approves one and bulk-rejects
+  // two, so seed enough for both projects.
+  for (let i = 1; i <= 8; i += 1) {
+    const name = `Playwright Manage Person ${i}`;
+    await cite(await entity(name), 'pending', `A letter from ${name} about the lighthouse.`);
+  }
+
+  // An approved entity for the promote-existing typeahead.
+  await cite(await entity('Playwright Manage Archivist'), 'approved', 'Playwright Manage Archivist wrote to the keeper.');
+
+  // Pending authority suggestions: one per browser project.
+  for (let i = 1; i <= 2; i += 1) {
+    const entityId = await entity(`Playwright Manage Suggested ${i}`);
+    await cite(entityId, 'approved', `Playwright Manage Suggested ${i} signed the log.`);
+    const authorityId = await db.authoritiesAsync.create({
+      authority_type: 'person',
+      canonical_name: `Playwright Manage Authority ${i}`,
+      description: null,
+      properties: {},
+      external_source: null,
+      external_key: null
+    });
+    await db.authorityLinkSuggestionsAsync.createIfMissing({
+      entity_id: entityId,
+      suggested_authority_id: authorityId,
+      confidence: 0.9,
+      match_method: 'exact_canonical',
+      status: 'pending'
+    });
+  }
+
+  const phrase = 'playwright manage lighthouse';
+  await db.runAsync(`
+    INSERT INTO sentiment_annotations (
+      transcript_id, document_id, span_start, span_end,
+      evidence_excerpt, polarity, intensity, confidence,
+      voice_role, target_kind, target_entity_id, target_phrase,
+      emotion_phrase_verbatim, approval_status, auto_approved
+    ) VALUES (?, ?, 0, ?, ?, 'neutral', 'low', 0.9, 'author',
+              'phrase', NULL, ?, ?, 'approved', 0)
+  `, [transcriptId, documentId, phrase.length, `evidence with ${phrase}`, phrase, `verbatim ${phrase}`]);
+
+  const managerId = await db.usersAsync.create({
+    username: 'playwrightmanager',
+    email: 'playwrightmanager@example.com',
+    passwordHash: bcrypt.hashSync('pw-manager-abc99!', 4),
+    role: 'user',
+    status: 'active',
+    accessAll: false,
+    canUseSystemApiKeys: false
+  });
+  await db.userCollectionAccessAsync.grant(managerId, collectionId, 'manager');
+}
+
 initApp()
   .then(seedCuratorBrowserFixture)
   .then(seedPublicReaderBrowserFixture)
+  .then(seedManageKnowledgeBrowserFixture)
   .then(() => {
     const server = app.listen(port, '127.0.0.1', () => {
       console.log(`[playwright] Bartelby test server listening on http://127.0.0.1:${port}`);
