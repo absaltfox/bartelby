@@ -93,65 +93,17 @@
   }) %>
 </div>
 
-<div class="modal-overlay is-hidden" id="review-bulk-delete-modal" role="dialog" aria-modal="true" aria-labelledby="review-bulk-delete-title">
-  <div class="modal-dialog">
-    <div class="modal-header">
-      <h3 id="review-bulk-delete-title">Delete <span id="review-bulk-delete-count">N</span> citation(s) permanently?</h3>
-    </div>
-    <div class="modal-body">
-      <p class="muted">This removes citation evidence records and cannot be undone. Approved citations are excluded automatically.</p>
-    </div>
-    <div class="modal-actions">
-      <button type="button" class="btn-danger" id="review-bulk-delete-confirm">Delete</button>
-      <button type="button" class="btn-secondary" id="review-bulk-delete-cancel">Cancel</button>
-    </div>
-  </div>
-</div>
+<%- include('../partials/knowledge/review-bulk-delete-modal') %>
+<%- include('../partials/knowledge/review-preview-modal') %>
 
-<div class="modal-overlay is-hidden" id="review-preview-modal" role="dialog" aria-modal="true" aria-labelledby="review-preview-modal-title">
-  <div class="modal-dialog review-preview-modal-dialog">
-    <div class="modal-header">
-      <div class="review-preview-modal-heading">
-        <p class="kg-panel-eyebrow">Passage Preview</p>
-        <h3 id="review-preview-modal-title">Document preview</h3>
-      </div>
-      <button type="button" class="modal-close" id="review-preview-modal-close" aria-label="Close">&times;</button>
-    </div>
-    <div class="modal-body review-preview-modal-body">
-      <div class="review-preview-meta" id="review-preview-meta"></div>
-      <div class="review-preview-layout">
-        <section class="review-preview-panel">
-          <div class="review-preview-panel-header">
-            <h4>Original document</h4>
-            <span class="review-preview-page-label" id="review-preview-page-label"></span>
-          </div>
-          <div class="review-preview-image-wrap" id="review-preview-image-wrap">
-            <p class="muted">Loading image preview…</p>
-          </div>
-        </section>
-        <section class="review-preview-panel">
-          <div class="review-preview-panel-header">
-            <h4>Transcript context</h4>
-            <span class="review-preview-transcript-label" id="review-preview-transcript-label"></span>
-          </div>
-          <div class="review-preview-transcript" id="review-preview-transcript">
-            <p class="muted">Loading transcript preview…</p>
-          </div>
-          <p class="review-preview-passage-note" id="review-preview-passage-note"></p>
-        </section>
-      </div>
-      <div class="review-preview-context" id="review-preview-context"></div>
-      <div class="review-preview-footer">
-        <a href="#" class="btn-secondary btn-sm" id="review-preview-document-link" target="_blank" rel="noopener">Open full document</a>
-      </div>
-    </div>
-  </div>
-</div>
-
+<%# /js/review-extractions.js builds preview-context links from the two
+    *HrefBase values; the shared script holds no /admin/ path (#125 FR8). %>
 <script id="review-extractions-config" type="application/json"><%- JSON.stringify({
   bulkApproveUrl: '/admin/knowledge/review-extractions/bulk/approve',
   bulkRejectUrl: '/admin/knowledge/review-extractions/bulk/reject',
   bulkDeleteUrl: '/admin/knowledge/review-extractions/bulk/delete',
+  entityHrefBase: '/admin/knowledge/entities/',
+  authorityHrefBase: '/admin/knowledge/authorities/',
   csrfToken: typeof csrfToken !== 'undefined' ? csrfToken : null
 }).replace(/</g, '\\u003c') %></script>
 <script src="/js/review-extractions.js"></script>

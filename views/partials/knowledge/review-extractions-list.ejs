@@ -19,9 +19,17 @@
     - csrfToken
   Locals (optional):
     - urlPrefix: action URL prefix (default '/admin/knowledge')
+    - loadError: true when the list query failed; renders the error state
+      instead of the empty state, so a failure never reads as "nothing
+      waiting" (#126 FR3; docs/ui-template-standards.md "Feedback States")
+    - isAdmin: whether the viewer is an admin (default true). The empty
+      state's "check extraction jobs" link targets an admin-only page, so it
+      is shown to admins only (#125 FR8).
 %>
 <%
   const _urlPrefix = (typeof urlPrefix !== 'undefined' && urlPrefix) ? urlPrefix : '/admin/knowledge';
+  const _loadError = (typeof loadError !== 'undefined') && !!loadError;
+  const _isAdmin = (typeof isAdmin === 'undefined') ? true : !!isAdmin;
 
   function reviewListHref(targetStatus, targetPage, targetKind) {
     var params = [];
@@ -83,12 +91,19 @@
       <span class="save-status" id="review-bulk-status"></span>
     </div>
 
-    <% if (reviewItems.length === 0) { %>
+    <% if (_loadError) { %>
+      <div class="alert alert-error" role="alert" data-knowledge-load-error>Couldn't load the evidence queue. Try again.</div>
+    <% } else if (reviewItems.length === 0) { %>
       <div class="empty-state">
         <% if (approvalStatus === 'pending') { %>
           <p>No extraction evidence is waiting for review right now<%= reviewKind && reviewKind !== 'all' ? ' for this filter' : '' %>.</p>
           <p class="muted">New low-confidence extractions will appear here automatically, while high-confidence evidence is auto-approved.</p>
-          <p><a href="<%= _urlPrefix %>">Return to Knowledge overview</a> or <a href="/admin/jobs?type=extraction">check extraction jobs</a>.</p>
+          <% if (_isAdmin) { %>
+            <p><a href="<%= _urlPrefix %>">Return to Knowledge overview</a> or <a href="/admin/jobs?type=extraction">check extraction jobs</a>.</p>
+          <% } else { %>
+            <p><a href="<%= _urlPrefix %>">Return to Knowledge overview</a>.</p>
+          <% } %>
+
         <% } else if (approvalStatus === 'approved') { %>
           <p>No approved evidence is available in this view.</p>
           <p class="muted">Approved citations become visible in the knowledge graph and can still be managed from entity pages.</p>

@@ -7,8 +7,8 @@ const { requireCurate, requireCurateAll } = require('../middleware/curator-permi
 const db = require('../database/db');
 const { asyncHandler } = require('../utils/async-handler');
 const audit = require('../utils/audit-log');
-const { normalizeComparable } = require('../utils/entity-resolution');
 const { flashesFromQuery } = require('../utils/flash-from-query');
+const curationActions = require('../utils/knowledge-curation-actions');
 
 // PR 4 — collection-scoped knowledge workbench.
 // Per docs/superpowers/specs/2026-06-26-collection-scoped-knowledge-workbench-design.md
@@ -146,18 +146,6 @@ function parseJsonMaybe(value) {
   }
 }
 
-function compactText(value, maxLength = 220) {
-  const text = String(value || '').replace(/\s+/g, ' ').trim();
-  if (!text) return '';
-  if (text.length <= maxLength) return text;
-  return text.slice(0, Math.max(0, maxLength - 3)).trimEnd() + '...';
-}
-
-function pluralizeCount(count, singular, plural) {
-  const n = Number(count || 0);
-  return `${n} ${n === 1 ? singular : (plural || singular + 's')}`;
-}
-
 function groupRowsByKey(rows, key) {
   const grouped = {};
   (rows || []).forEach((row) => {
@@ -282,60 +270,9 @@ async function buildAuthorityDetailViewModel(authorityId) {
   };
 }
 
-function formatConfidenceLabel(confidence) {
-  if (confidence == null || Number.isNaN(Number(confidence))) return null;
-  return `Confidence ${Math.round(Number(confidence) * 100)}%`;
-}
-
-function formatMatchMethodLabel(method) {
-  const label = String(method || '').replace(/_/g, ' ').trim();
-  return label ? `Method: ${label}` : null;
-}
-
-function decorateSuggestionDisplay(suggestion) {
-  if (!suggestion) return suggestion;
-
-  const entityName = normalizeComparable(suggestion.entity_name);
-  const authorityName = normalizeComparable(suggestion.suggested_authority_name);
-  const exactNameMatch = suggestion.exact_name_match != null
-    ? !!Number(suggestion.exact_name_match)
-    : (!!entityName && entityName === authorityName);
-  const memberCount = Number(suggestion.suggested_authority_member_count || 0);
-  const documentCount = Number(suggestion.suggested_authority_document_count || 0);
-  const contextPending = suggestion.source_document_title === undefined
-    && suggestion.source_evidence_text === undefined
-    && suggestion.suggested_authority_member_count === undefined
-    && suggestion.suggested_authority_document_count === undefined;
-  const currentAuthorityId = Number(suggestion.current_authority_id);
-  const suggestedAuthorityId = Number(suggestion.suggested_authority_id);
-  let currentAuthorityLabel = null;
-  if (Number.isInteger(currentAuthorityId) && currentAuthorityId > 0) {
-    currentAuthorityLabel = currentAuthorityId === suggestedAuthorityId
-      ? 'Already linked to this authority'
-      : `Currently linked to ${suggestion.current_authority_name || 'another authority'}`;
-  }
-
-  return {
-    ...suggestion,
-    exact_name_match: exactNameMatch,
-    source_context_pending: contextPending,
-    confidence_label: formatConfidenceLabel(suggestion.confidence),
-    match_method_label: formatMatchMethodLabel(suggestion.match_method),
-    source_document_label: contextPending ? 'Loading context...' : (suggestion.source_document_title || 'Document context unavailable'),
-    source_evidence_excerpt: compactText(suggestion.source_evidence_text, 220),
-    suggested_authority_member_count: memberCount,
-    suggested_authority_document_count: documentCount,
-    suggested_authority_stats_label: contextPending ? 'Loading authority stats...' : [
-      pluralizeCount(memberCount, 'member'),
-      pluralizeCount(documentCount, 'document')
-    ].join(', '),
-    current_authority_label: currentAuthorityLabel
-  };
-}
-
-function decorateSuggestionsDisplay(suggestions) {
-  return (suggestions || []).map(decorateSuggestionDisplay);
-}
+// Suggestion card decoration moved to utils/knowledge-curation-actions.js so
+// the manage queue and its context endpoint decorate the same way (#125).
+const { decorateSuggestionsDisplay } = curationActions;
 
 async function buildAuthorityRows(authorities) {
   const stores = graphStores();
@@ -551,108 +488,52 @@ router.get('/suggestions/context.json', requireAdmin, asyncHandler(async (req, r
   res.json({ suggestions: decorateSuggestionsDisplay(rows) });
 }));
 
+// The suggestion action bodies live in utils/knowledge-curation-actions.js,
+// shared with the collection-scoped manage routes (#125, Q1 A); responses
+// and audit events here are unchanged (FR9).
 router.post('/suggestions/bulk/approve', express.json(), requireCurateAll('authoritySuggestion', 'ids'), asyncHandler(async (req, res) => {
-  const stores = graphStores();
   const rawIds = Array.isArray(req.body.ids) ? req.body.ids : [];
   const ids = rawIds.map(Number).filter(Number.isInteger);
   if (ids.length === 0) return res.status(400).json({ error: 'No ids provided.' });
   if (ids.length > 200) return res.status(400).json({ error: 'Too many ids — limit 200 per request.' });
 
-  const results = [];
-  const removedIds = new Set();
-
-  for (const id of ids) {
-    try {
-      const s = await stores.authorityLinkSuggestions.getById(id);
-      if (!s) {
-        results.push({ id, success: false, error: 'not_found' });
-        continue;
-      }
-      if (s.status !== 'pending') {
-        results.push({ id, success: false, error: 'already_reviewed' });
-        removedIds.add(id);
-        continue;
-      }
-      const siblings = await stores.authorityLinkSuggestions.list('pending', 100, { entityId: s.entity_id });
-      const removedSiblingIds = siblings.filter(x => x.id !== id).map(x => x.id);
-      await db.withTransactionAsync(async () => {
-        await stores.authorityLinkSuggestions.approve(id, req.user.id);
-      });
-      results.push({ id, success: true, removedSiblingIds });
-      removedIds.add(id);
-      removedSiblingIds.forEach(sid => removedIds.add(sid));
-    } catch (err) {
-      results.push({ id, success: false, error: err.message });
-    }
-  }
+  const { results, removedIds, succeeded } = await curationActions.bulkSuggestions('approve', ids, { userId: req.user.id });
 
   audit.log('admin.authority_suggestions_bulk_approved', {
     ...audit.reqContext(req),
     requested: ids.length,
-    succeeded: results.filter(r => r.success).length,
-    removedIds: Array.from(removedIds)
+    succeeded,
+    removedIds
   });
 
-  res.json({ results, removedIds: Array.from(removedIds) });
+  res.json({ results, removedIds });
 }));
 
 router.post('/suggestions/bulk/reject', express.json(), requireCurateAll('authoritySuggestion', 'ids'), asyncHandler(async (req, res) => {
-  const stores = graphStores();
   const rawIds = Array.isArray(req.body.ids) ? req.body.ids : [];
   const ids = rawIds.map(Number).filter(Number.isInteger);
   if (ids.length === 0) return res.status(400).json({ error: 'No ids provided.' });
   if (ids.length > 200) return res.status(400).json({ error: 'Too many ids — limit 200 per request.' });
 
-  const results = [];
-  const removedIds = new Set();
-
-  for (const id of ids) {
-    try {
-      const s = await stores.authorityLinkSuggestions.getById(id);
-      if (!s) {
-        results.push({ id, success: false, error: 'not_found' });
-        continue;
-      }
-      if (s.status !== 'pending') {
-        results.push({ id, success: false, error: 'already_reviewed' });
-        removedIds.add(id);
-        continue;
-      }
-      await stores.authorityLinkSuggestions.reject(id, req.user.id);
-      results.push({ id, success: true });
-      removedIds.add(id);
-    } catch (err) {
-      results.push({ id, success: false, error: err.message });
-    }
-  }
+  const { results, removedIds, succeeded } = await curationActions.bulkSuggestions('reject', ids, { userId: req.user.id });
 
   audit.log('admin.authority_suggestions_bulk_rejected', {
     ...audit.reqContext(req),
     requested: ids.length,
-    succeeded: results.filter(r => r.success).length,
-    removedIds: Array.from(removedIds)
+    succeeded,
+    removedIds
   });
 
-  res.json({ results, removedIds: Array.from(removedIds) });
+  res.json({ results, removedIds });
 }));
 
 router.post('/suggestions/:id/approve', express.json(), requireCurate('authoritySuggestion', 'id'), asyncHandler(async (req, res) => {
-  const stores = graphStores();
   const id = parseInt(req.params.id, 10);
   if (!Number.isInteger(id)) return res.status(400).json({ error: 'Invalid id.' });
 
-  const suggestion = await stores.authorityLinkSuggestions.getById(id);
-  if (!suggestion) return res.status(404).json({ error: 'Authority suggestion not found.' });
-  if (suggestion.status !== 'pending') {
-    return res.status(409).json({ error: 'Suggestion already reviewed.' });
-  }
-
-  const siblings = await stores.authorityLinkSuggestions.list('pending', 100, { entityId: suggestion.entity_id });
-  const removedSiblingIds = siblings.filter(s => s.id !== id).map(s => s.id);
-
-  await db.withTransactionAsync(async () => {
-    await stores.authorityLinkSuggestions.approve(id, req.user.id);
-  });
+  const result = await curationActions.approveSuggestion({ id, userId: req.user.id });
+  if (!result.ok) return res.status(result.status).json({ error: result.error });
+  const { suggestion, removedSiblingIds } = result;
 
   audit.log('admin.authority_suggestion_approved', {
     ...audit.reqContext(req),
@@ -666,17 +547,12 @@ router.post('/suggestions/:id/approve', express.json(), requireCurate('authority
 }));
 
 router.post('/suggestions/:id/reject', express.json(), requireCurate('authoritySuggestion', 'id'), asyncHandler(async (req, res) => {
-  const stores = graphStores();
   const id = parseInt(req.params.id, 10);
   if (!Number.isInteger(id)) return res.status(400).json({ error: 'Invalid id.' });
 
-  const suggestion = await stores.authorityLinkSuggestions.getById(id);
-  if (!suggestion) return res.status(404).json({ error: 'Authority suggestion not found.' });
-  if (suggestion.status !== 'pending') {
-    return res.status(409).json({ error: 'Suggestion already reviewed.' });
-  }
-
-  await stores.authorityLinkSuggestions.reject(id, req.user.id);
+  const result = await curationActions.rejectSuggestion({ id, userId: req.user.id });
+  if (!result.ok) return res.status(result.status).json({ error: result.error });
+  const { suggestion } = result;
 
   audit.log('admin.authority_suggestion_rejected', {
     ...audit.reqContext(req),
@@ -845,13 +721,7 @@ router.post('/bulk/delete', requireAdmin, express.urlencoded({ extended: false }
     return res.redirect(appendRedirectParams(returnTo, { error: 'Select no more than 200 authorities at once.' }));
   }
 
-  let deleted = 0;
-  for (const id of ids) {
-    const authority = await stores.authorities.getById(id);
-    if (!authority) continue;
-    await stores.authorities.delete(id);
-    deleted += 1;
-  }
+  const { deleted } = await curationActions.deleteAuthorities({ ids });
 
   audit.log('admin.authorities_bulk_deleted', {
     ...audit.reqContext(req),
@@ -878,31 +748,13 @@ router.post('/bulk/merge', requireAdmin, express.urlencoded({ extended: false })
     return res.redirect(appendRedirectParams(returnTo, { error: 'Select no more than 200 authorities at once.' }));
   }
 
-  const target = await stores.authorities.getById(targetAuthorityId);
-  if (!target) {
-    return res.redirect(appendRedirectParams(returnTo, { error: 'The authority to keep was not found.' }));
+  // Validation and the transactional merge are shared with the manage
+  // route (utils/knowledge-curation-actions.js; #125 Q1 A).
+  const result = await curationActions.mergeAuthorities({ ids, targetAuthorityId });
+  if (!result.ok) {
+    return res.redirect(appendRedirectParams(returnTo, { error: result.error }));
   }
-
-  const mergeIds = ids.filter((id) => id !== targetAuthorityId);
-  if (!mergeIds.length) {
-    return res.redirect(appendRedirectParams(returnTo, { error: 'Select at least one other authority to merge into the authority to keep.' }));
-  }
-
-  for (const id of mergeIds) {
-    const authority = await stores.authorities.getById(id);
-    if (!authority) {
-      return res.redirect(appendRedirectParams(returnTo, { error: 'One selected authority was not found.' }));
-    }
-    if (authority.authority_type !== target.authority_type) {
-      return res.redirect(appendRedirectParams(returnTo, { error: 'Bulk merge only supports authorities of the same type.' }));
-    }
-  }
-
-  await db.withTransactionAsync(async () => {
-    for (const id of mergeIds) {
-      await stores.authorities.mergeAuthorities(targetAuthorityId, id);
-    }
-  });
+  const { mergeIds } = result;
 
   audit.log('admin.authorities_bulk_merged', {
     ...audit.reqContext(req),

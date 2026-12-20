@@ -341,7 +341,7 @@ describe('admin authority suggestions AJAX', () => {
     expect(res.text).toContain('Method: embedding');
   });
 
-  it('client renderCard includes polished sections and exact-name selection data', () => {
+  it('client renderCard includes polished sections and exact-name selection data', async () => {
     const script = fs.readFileSync(
       path.join(__dirname, '../../public/js/admin-authority-suggestions.js'),
       'utf8'
@@ -352,8 +352,22 @@ describe('admin authority suggestions AJAX', () => {
     expect(script).toContain('data-exact-name-match');
     expect(script).toContain('data-context-pending');
     expect(script).toContain('skeleton-line');
-    expect(script).toContain('suggestions/context.json');
     expect(script).toContain('Method: ');
+
+    // The shared script takes its card-context endpoint from page config
+    // (#125 FR8, review R-02; docs/ui-template-standards.md "Shared knowledge
+    // page scripts take URLs from page configuration"), so the admin page's
+    // bootstrap JSON must carry the context.json URL under `urls.context`.
+    expect(script).toContain("urlFor('context')");
+    const res = await agent.get('/admin/knowledge/authorities/suggestions?status=pending');
+    expect(res.status).toBe(200);
+    const match = res.text.match(
+      /<script type="application\/json" id="suggestions-bootstrap">([\s\S]*?)<\/script>/
+    );
+    expect(match).not.toBeNull();
+    const bootstrap = JSON.parse(match[1]);
+    expect(bootstrap.urls).toBeDefined();
+    expect(bootstrap.urls.context).toBe('/admin/knowledge/authorities/suggestions/context.json');
   });
 
   it('POST /suggestions/:id/approve approves and returns removedSiblingIds', async () => {

@@ -1,7 +1,53 @@
 // Authority Suggestions — AJAX approve/reject, selection, bulk, load-more.
+//
+// Shared by the admin queue and the collection-scoped manage queue (#125).
+// Every endpoint and link URL comes from the `urls` object in the page's
+// #suggestions-bootstrap JSON, never from a literal path, so a manager's page
+// never calls a route the server refuses for non-admins (FR8;
+// docs/ui-template-standards.md, shared knowledge scripts). A missing URL
+// disables that feature; a null link base renders plain text. `{id}` and
+// `{entityId}` in a URL template are replaced per call.
+//
+// `urls` keys: approve, reject (per card), bulkApprove, bulkReject, context
+// (the card-context endpoint), list (the load-more endpoint),
+// disambiguationApprove, disambiguationNewAuthority, entityHrefBase,
+// authorityHrefBase.
 
 (function() {
   'use strict';
+
+  var URLS = readBootstrap().urls || {};
+
+  function urlFor(key, params) {
+    var template = URLS[key];
+    if (!template) return null;
+    return String(template).replace(/\{(\w+)\}/g, function(match, name) {
+      return params && params[name] != null ? encodeURIComponent(params[name]) : match;
+    });
+  }
+
+  function linkOrText(baseKey, id, label) {
+    var base = URLS[baseKey];
+    var text = escHtml(label);
+    if (!base) return text;
+    return '<a href="' + escHtml(base + encodeURIComponent(id)) + '">' + text + '</a>';
+  }
+
+  // 403 means "not allowed", not "session expired" (#125 FR5); the shared
+  // classifier also tells a CSRF failure apart (docs/ui-template-standards.md
+  // "Feedback States").
+  function failureMessage(r, fallback) {
+    var classifier = window.BartelbyFetchResult;
+    if (r.response && classifier && typeof classifier.classify === 'function') {
+      var verdict = classifier.classify(r.response, r.data);
+      if (!verdict.ok && (r.status === 401 || r.status === 403 || r.response.redirected)) {
+        return verdict.message;
+      }
+    } else if (r.status === 403) {
+      return 'You don\'t have permission to do that.';
+    }
+    return (r.data && r.data.error) || fallback;
+  }
 
   function getCsrfToken() {
     var meta = document.querySelector('meta[name="csrf-token"]');
@@ -12,7 +58,8 @@
     return String(str || '')
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;');
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
   }
 
   function readBootstrap() {
@@ -69,23 +116,24 @@
     });
     var data = null;
     try { data = await res.json(); } catch (e) {}
-    return { status: res.status, data: data };
+    return { status: res.status, data: data, response: res };
   }
 
   async function handleApprove(suggestionId) {
     var card = findCard(suggestionId);
+    var url = urlFor('approve', { id: suggestionId });
+    if (!url) return;
     setRowError(card, '');
     setRowBusy(card, true);
     try {
-      var r = await postJSON('/admin/knowledge/authorities/suggestions/' + suggestionId + '/approve');
+      var r = await postJSON(url);
       if (r.status === 200 && r.data && r.data.success) {
         fadeAndRemove(card);
         (r.data.removedSiblingIds || []).forEach(function(sid) { fadeAndRemove(findCard(sid)); });
         return;
       }
       if (r.status === 404 || r.status === 409) { fadeAndRemove(card); return; }
-      if (r.status === 403) { setRowError(card, 'Session expired — refresh the page.'); }
-      else { setRowError(card, (r.data && r.data.error) || 'Approve failed — try again.'); }
+      setRowError(card, failureMessage(r, 'Approve failed — try again.'));
     } catch (err) {
       setRowError(card, 'Network error — try again.');
     } finally {
@@ -95,14 +143,15 @@
 
   async function handleReject(suggestionId) {
     var card = findCard(suggestionId);
+    var url = urlFor('reject', { id: suggestionId });
+    if (!url) return;
     setRowError(card, '');
     setRowBusy(card, true);
     try {
-      var r = await postJSON('/admin/knowledge/authorities/suggestions/' + suggestionId + '/reject');
+      var r = await postJSON(url);
       if (r.status === 200 && r.data && r.data.success) { fadeAndRemove(card); return; }
       if (r.status === 404 || r.status === 409) { fadeAndRemove(card); return; }
-      if (r.status === 403) { setRowError(card, 'Session expired — refresh the page.'); }
-      else { setRowError(card, (r.data && r.data.error) || 'Reject failed — try again.'); }
+      setRowError(card, failureMessage(r, 'Reject failed — try again.'));
     } catch (err) {
       setRowError(card, 'Network error — try again.');
     } finally {
@@ -220,7 +269,7 @@
                checkbox +
                '<div class="authority-suggestion-title-group">' +
                  '<span class="authority-suggestion-kicker">Entity under review</span>' +
-                 '<h2><a href="/admin/knowledge/entities/' + s.entity_id + '">' + escHtml(s.entity_name) + '</a></h2>' +
+                 '<h2>' + linkOrText('entityHrefBase', s.entity_id, s.entity_name) + '</h2>' +
                  '<div class="authority-suggestion-meta">' +
                    '<span class="entity-type-badge entity-type-' + escHtml(s.entity_type) + '">' + escHtml(s.entity_type) + '</span>' +
                    '<span class="status-badge ' + statusBadgeClass(s.status) + '">' + escHtml(s.status) + '</span>' +
@@ -240,7 +289,7 @@
                '<section class="authority-suggestion-context-section" aria-label="Suggested authority context">' +
                  '<span class="authority-suggestion-section-label">Suggested authority</span>' +
                  '<p class="authority-suggestion-authority">' +
-                   '<a href="/admin/knowledge/authorities/' + s.suggested_authority_id + '">' + escHtml(s.suggested_authority_name) + '</a>' +
+                   linkOrText('authorityHrefBase', s.suggested_authority_id, s.suggested_authority_name) +
                  '</p>' +
                  renderAuthorityStatsContext(s) +
                '</section>' +
@@ -280,10 +329,11 @@
     var ids = cards
       .map(function(card) { return card.getAttribute('data-suggestion-id'); })
       .filter(Boolean);
-    if (!ids.length) return;
+    var contextUrl = urlFor('context');
+    if (!ids.length || !contextUrl) return;
     cards.forEach(function(card) { card.setAttribute('data-context-pending', 'loading'); });
     try {
-      var res = await fetch('/admin/knowledge/authorities/suggestions/context.json?ids=' + encodeURIComponent(ids.join(',')), {
+      var res = await fetch(contextUrl + '?ids=' + encodeURIComponent(ids.join(',')), {
         credentials: 'same-origin',
         headers: { 'Accept': 'application/json' }
       });
@@ -302,12 +352,13 @@
     var loadMoreBlock = document.getElementById('suggestions-load-more');
     if (!loadMoreBlock) return;
     var btn = loadMoreBlock.querySelector('button');
-    if (!btn || btn.disabled) return;
+    var listUrl = urlFor('list');
+    if (!btn || btn.disabled || !listUrl) return;
 
     var bootstrap = readBootstrap();
     var beforeCreatedAt = loadMoreBlock.getAttribute('data-before-created-at');
     var beforeId = loadMoreBlock.getAttribute('data-before-id');
-    var url = '/admin/knowledge/authorities/suggestions.json'
+    var url = listUrl
             + '?status=' + encodeURIComponent(bootstrap.status)
             + (bootstrap.matchMethodFilter && bootstrap.matchMethodFilter.length > 0 ? '&matchMethod=' + encodeURIComponent(bootstrap.matchMethodFilter.join(',')) : '')
             + '&limit=' + encodeURIComponent(bootstrap.pageSize)
@@ -424,14 +475,17 @@
     if (approveBtn) approveBtn.disabled = true;
     if (rejectBtn)  rejectBtn.disabled  = true;
 
-    var url = kind === 'approve'
-      ? '/admin/knowledge/authorities/suggestions/bulk/approve'
-      : '/admin/knowledge/authorities/suggestions/bulk/reject';
+    var url = urlFor(kind === 'approve' ? 'bulkApprove' : 'bulkReject');
+    if (!url) {
+      if (approveBtn) approveBtn.disabled = false;
+      if (rejectBtn)  rejectBtn.disabled  = false;
+      return;
+    }
 
     try {
       var r = await postJSON(url, { ids: ids });
       if (r.status !== 200 || !r.data) {
-        window.alert((r.data && r.data.error) || 'Bulk action failed.');
+        window.alert(failureMessage(r, 'Bulk action failed.'));
         if (approveBtn) approveBtn.disabled = false;
         if (rejectBtn)  rejectBtn.disabled  = false;
         return;
@@ -484,13 +538,12 @@
           var authorityId = Number(checked.value);
           var siblings = card.querySelectorAll('input[type="radio"]').length - 1;
           if (!confirm('Approve this authority and cascade-reject the other ' + siblings + ' candidate(s)?')) return;
+          var approveUrl = urlFor('disambiguationApprove', { entityId: entityId });
+          if (!approveUrl) return;
           approveBtn.disabled = true;
           setDisambigError('');
           try {
-            var result = await postJSON(
-              '/admin/knowledge/authorities/suggestions/disambiguation/' + encodeURIComponent(entityId) + '/approve',
-              { authorityId: authorityId }
-            );
+            var result = await postJSON(approveUrl, { authorityId: authorityId });
             if (result.status >= 200 && result.status < 300 && result.data && result.data.success) {
               window.location.reload();
             } else {
@@ -508,13 +561,12 @@
         newAuthBtn.addEventListener('click', async function() {
           var total = card.querySelectorAll('input[type="radio"]').length;
           if (!confirm('Reject all ' + total + ' candidate authority(ies) and create a fresh authority for this entity?')) return;
+          var newAuthorityUrl = urlFor('disambiguationNewAuthority', { entityId: entityId });
+          if (!newAuthorityUrl) return;
           newAuthBtn.disabled = true;
           setDisambigError('');
           try {
-            var result = await postJSON(
-              '/admin/knowledge/authorities/suggestions/disambiguation/' + encodeURIComponent(entityId) + '/new-authority',
-              {}
-            );
+            var result = await postJSON(newAuthorityUrl, {});
             if (result.status >= 200 && result.status < 300 && result.data && result.data.success) {
               window.location.reload();
             } else {

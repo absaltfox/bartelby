@@ -2047,6 +2047,12 @@ const curatorAccessAsync = curatorAccessFactory({
   roleAtLeast
 });
 
+// Item-in-collection checks for the manage knowledge routes (#125, NFR1):
+// "is this item in collection C?", where curatorAccessAsync answers "may this
+// user curate it in some collection". See database/models/collection-scope.js.
+const { collectionScopeFactory } = require('./models/collection-scope');
+const collectionScopeAsync = collectionScopeFactory({ getAsync, allAsync });
+
 function getDb() { return db; }
 
 // ---------------------------------------------------------------------------
@@ -2191,5 +2197,6 @@ module.exports = {
   relationshipTypeAliasesAsync,
   authorityChronologyAsync,
   sentimentPhraseSuppressionsAsync,
-  curatorAccessAsync
+  curatorAccessAsync,
+  collectionScopeAsync
 };

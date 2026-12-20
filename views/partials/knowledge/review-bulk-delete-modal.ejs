@@ -1,0 +1,25 @@
+<%#
+  Bulk-delete confirmation modal for the review-extractions queue.
+
+  /js/review-extractions-bulk.js opens it from the "Delete selected" button
+  and posts only after "Delete" is pressed; without it the button does
+  nothing. Shared by the admin and manage queues (#125 FR1.2) so both pages
+  render the same markup.
+
+  Per docs/ui-template-standards.md ("Modal Standards", "Bulk Selection
+  Toolbars").
+%>
+<div class="modal-overlay is-hidden" id="review-bulk-delete-modal" role="dialog" aria-modal="true" aria-labelledby="review-bulk-delete-title" data-testid="review-bulk-delete-modal">
+  <div class="modal-dialog">
+    <div class="modal-header">
+      <h3 id="review-bulk-delete-title">Delete <span id="review-bulk-delete-count">N</span> citation(s) permanently?</h3>
+    </div>
+    <div class="modal-body">
+      <p class="muted">This removes citation evidence records and cannot be undone. Approved citations are excluded automatically.</p>
+    </div>
+    <div class="modal-actions">
+      <button type="button" class="btn-danger" id="review-bulk-delete-confirm" data-testid="review-bulk-delete-confirm">Delete</button>
+      <button type="button" class="btn-secondary" id="review-bulk-delete-cancel" data-testid="review-bulk-delete-cancel">Cancel</button>
+    </div>
+  </div>
+</div>

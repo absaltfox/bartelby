@@ -22,9 +22,19 @@
   Locals (optional):
     - groupedTruncated, groupedTotalUnits: grouped pagination hint state
     - urlPrefix: action URL prefix (default '/admin/knowledge')
+    - entityHref: base for entity links (default urlPrefix + '/entities/');
+      the manage surface passes '/entities/' (#125 FR8)
+    - authorityHref: base for authority links (default
+      urlPrefix + '/authorities/'); null renders the name as plain text,
+      since no manager-visible authority page exists (#125 FR8, Q5)
+    - loadError: true when the list query failed; renders the error state
+      instead of the empty state (#126 FR3)
 %>
 <%
   const _urlPrefix = (typeof urlPrefix !== 'undefined' && urlPrefix) ? urlPrefix : '/admin/knowledge';
+  const _entityHref = (typeof entityHref !== 'undefined' && entityHref) ? entityHref : (_urlPrefix + '/entities/');
+  const _authorityHref = (typeof authorityHref === 'undefined') ? (_urlPrefix + '/authorities/') : authorityHref;
+  const _loadError = (typeof loadError !== 'undefined') && !!loadError;
 %>
   <% if (status === 'pending') { %>
     <div class="bulk-toolbar bulk-toolbar--sticky bulk-toolbar--suggestions">
@@ -55,7 +65,9 @@
         ? decisionUnits.filter(u => u.type === 'group').length
         : 0;
     %>
-    <% if (!suggestions.length && !useDecisionUnits) { %>
+    <% if (_loadError) { %>
+      <div class="alert alert-error" role="alert" data-knowledge-load-error>Couldn't load the authority suggestions. Try again.</div>
+    <% } else if (!suggestions.length && !useDecisionUnits) { %>
       <div class="empty-state" data-empty-state>
         <p>No authority suggestions were found for this filter.</p>
       </div>
@@ -85,7 +97,7 @@
             <div class="authority-suggestion-card-header">
               <div class="authority-suggestion-title-group">
                 <span class="authority-suggestion-kicker">Disambiguation required</span>
-                <h2><a href="<%= _urlPrefix %>/entities/<%= unit.entityId %>"><%= unit.entity.canonical_name %></a></h2>
+                <h2><a href="<%= _entityHref %><%= unit.entityId %>"><%= unit.entity.canonical_name %></a></h2>
                 <div class="authority-suggestion-meta">
                   <span class="entity-type-badge entity-type-<%= unit.entity.entity_type %>"><%= unit.entity.entity_type %></span>
                   <span class="status-badge status-running">pending</span>
@@ -128,7 +140,7 @@
               <input type="checkbox" class="suggestion-cb authority-suggestion-checkbox" value="<%= suggestion.id %>">
               <div class="authority-suggestion-title-group">
                 <span class="authority-suggestion-kicker">Entity under review</span>
-                <h2><a href="<%= _urlPrefix %>/entities/<%= suggestion.entity_id %>"><%= suggestion.entity_name %></a></h2>
+                <h2><a href="<%= _entityHref %><%= suggestion.entity_id %>"><%= suggestion.entity_name %></a></h2>
                 <div class="authority-suggestion-meta">
                   <span class="entity-type-badge entity-type-<%= suggestion.entity_type %>"><%= suggestion.entity_type %></span>
                   <span class="status-badge status-running"><%= suggestion.status %></span>
@@ -179,7 +191,7 @@
               <section class="authority-suggestion-context-section" aria-label="Suggested authority context">
                 <span class="authority-suggestion-section-label">Suggested authority</span>
                 <p class="authority-suggestion-authority">
-                  <a href="<%= _urlPrefix %>/authorities/<%= suggestion.suggested_authority_id %>"><%= suggestion.suggested_authority_name %></a>
+                  <% if (_authorityHref) { %><a href="<%= _authorityHref %><%= suggestion.suggested_authority_id %>"><%= suggestion.suggested_authority_name %></a><% } else { %><%= suggestion.suggested_authority_name %><% } %>
                 </p>
                 <p class="authority-suggestion-empty" data-context-stats <% if (suggestion.source_context_pending) { %>aria-busy="true"<% } %>>
                   <% if (suggestion.source_context_pending) { %>
@@ -215,7 +227,7 @@
             <% } %>
             <div class="authority-suggestion-title-group">
               <span class="authority-suggestion-kicker">Entity under review</span>
-              <h2><a href="<%= _urlPrefix %>/entities/<%= suggestion.entity_id %>"><%= suggestion.entity_name %></a></h2>
+              <h2><a href="<%= _entityHref %><%= suggestion.entity_id %>"><%= suggestion.entity_name %></a></h2>
               <div class="authority-suggestion-meta">
                 <span class="entity-type-badge entity-type-<%= suggestion.entity_type %>"><%= suggestion.entity_type %></span>
                 <span class="status-badge <%= suggestion.status === 'approved' ? 'status-done' : suggestion.status === 'rejected' ? 'status-failed' : 'status-running' %>"><%= suggestion.status %></span>
@@ -266,7 +278,7 @@
             <section class="authority-suggestion-context-section" aria-label="Suggested authority context">
               <span class="authority-suggestion-section-label">Suggested authority</span>
               <p class="authority-suggestion-authority">
-                <a href="<%= _urlPrefix %>/authorities/<%= suggestion.suggested_authority_id %>"><%= suggestion.suggested_authority_name %></a>
+                <% if (_authorityHref) { %><a href="<%= _authorityHref %><%= suggestion.suggested_authority_id %>"><%= suggestion.suggested_authority_name %></a><% } else { %><%= suggestion.suggested_authority_name %><% } %>
               </p>
               <p class="authority-suggestion-empty" data-context-stats <% if (suggestion.source_context_pending) { %>aria-busy="true"<% } %>>
                 <% if (suggestion.source_context_pending) { %>

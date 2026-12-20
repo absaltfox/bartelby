@@ -16,9 +16,24 @@
     - totalCount, totalPages, currentPage: pagination state
   Locals (optional):
     - urlPrefix: action URL prefix (default '/admin/knowledge')
+    - entityHref: base for entity links (default urlPrefix + '/entities/').
+      The manage surface passes '/entities/' (the reader page), since no
+      manage entity detail page exists (#125 FR8).
+    - loadError: true when the list query failed; renders the error state
+      instead of the empty state (#126 FR3)
+  Per-entity marker (optional):
+    - entity.has_public_page: the manage route sets it; false means the
+      entity has no approved citation in the collection, so its public page
+      would answer 403. Such an entity renders unlinked, with no "Open"
+      button and a muted note (#125 FR8, Build and Test loop-back 1;
+      docs/ui-template-standards.md "Shared knowledge page scripts take URLs
+      from page configuration"). Rows without the marker (the admin page)
+      keep today's links.
 %>
 <%
   const _urlPrefix = (typeof urlPrefix !== 'undefined' && urlPrefix) ? urlPrefix : '/admin/knowledge';
+  const _entityHref = (typeof entityHref !== 'undefined' && entityHref) ? entityHref : (_urlPrefix + '/entities/');
+  const _loadError = (typeof loadError !== 'undefined') && !!loadError;
 
   function entitiesListHref(type, query, page) {
     var params = [];
@@ -28,7 +43,9 @@
     return _urlPrefix + '/entities' + (params.length ? '?' + params.join('&') : '');
   }
 %>
-  <% if (entities.length === 0) { %>
+  <% if (_loadError) { %>
+    <div class="alert alert-error" role="alert" data-knowledge-load-error>Couldn't load the entities. Try again.</div>
+  <% } else if (entities.length === 0) { %>
     <div class="empty-state">
       <p>No entities found<% if (q) { %> for "<%= q %>"<% } %><% if (typeFilter !== 'all') { %> in type "<%= typeFilter %>"<% } %>.</p>
     </div>
@@ -46,10 +63,16 @@
         </thead>
         <tbody>
           <% entities.forEach(function(entity) { %>
+            <% var _noPublicPage = entity.has_public_page === false; %>
             <tr>
               <td><span class="entity-type-badge entity-type-<%= entity.entity_type %>"><%= entity.entity_type %></span></td>
               <td>
-                <strong><a href="<%= _urlPrefix %>/entities/<%= entity.id %>"><%= entity.canonical_name %></a></strong>
+                <% if (_noPublicPage) { %>
+                  <strong><%= entity.canonical_name %></strong>
+                  <div class="muted" data-entity-no-public-page>No approved evidence yet</div>
+                <% } else { %>
+                  <strong><a href="<%= _entityHref %><%= entity.id %>"><%= entity.canonical_name %></a></strong>
+                <% } %>
                 <% if (entity.description) { %>
                   <div class="muted"><%= entity.description %></div>
                 <% } %>
@@ -57,7 +80,9 @@
               <td><%= entity.alias_count || 0 %></td>
               <td><%= entity.citation_count || 0 %></td>
               <td>
-                <a href="<%= _urlPrefix %>/entities/<%= entity.id %>" class="btn-secondary btn-sm">Open</a>
+                <% if (!_noPublicPage) { %>
+                  <a href="<%= _entityHref %><%= entity.id %>" class="btn-secondary btn-sm">Open</a>
+                <% } %>
               </td>
             </tr>
           <% }) %>
