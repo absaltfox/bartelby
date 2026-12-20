@@ -2,6 +2,7 @@
 
 const storage = require('./storage');
 const config = require('../config');
+const { isIiifImageUrl, proxyUrlFor } = require('./iiif-image-proxy');
 
 const IMAGE_UPLOAD_RE = /^\/uploads\/[^?#]+\.(?:jpe?g|png|gif|webp)$/i;
 
@@ -55,21 +56,55 @@ function normalizeCollectionAssets(collection) {
   };
 }
 
-async function normalizeDocumentAssetsForDelivery(doc) {
+// IIIF page images are never sent to the browser as their upstream URL: the
+// page gets the Bartelby proxy URL instead, so the CSP `img-src` stays
+// `'self' data:` and readers never contact the IIIF host (#72, FR2;
+// docs/ui-template-standards.md "IIIF page images"). The proxy URL carries only
+// the document id and the page number. When no document id is known, the
+// image is dropped rather than leaked (fails closed).
+function toIiifProxyUrl(value, documentId, page, size) {
+  if (!isIiifImageUrl(value)) return value;
+  if (documentId == null) return null;
+  return proxyUrlFor(documentId, page, size);
+}
+
+async function deliverDocumentAssets(doc, firstPageSize) {
   const normalized = normalizeDocumentAssets(doc);
   if (!normalized) return normalized;
+  const metadata = normalized.metadata;
+  if (Array.isArray(metadata.additional_pages)) {
+    metadata.additional_pages = metadata.additional_pages
+      .map((page, index) => toIiifProxyUrl(page, normalized.id, index + 2, 'full'));
+  }
   return {
     ...normalized,
-    image_path: await maybeSignUploadUrl(normalized.image_path)
+    metadata,
+    image_path: await maybeSignUploadUrl(toIiifProxyUrl(normalized.image_path, normalized.id, 1, firstPageSize))
   };
 }
 
+// One argument only: callers pass these straight to `.map()`, so a second
+// parameter would receive the array index.
+async function normalizeDocumentAssetsForDelivery(doc) {
+  return deliverDocumentAssets(doc, 'full');
+}
+
+// List pages show page 1 as a thumbnail, so they ask the proxy for the
+// 400-wide IIIF derivative (FR1.5, NFR3).
+async function normalizeDocumentAssetsForListDelivery(doc) {
+  return deliverDocumentAssets(doc, 'thumb');
+}
+
+// `thumbnail_document_id` is computed by the collection thumbnail queries
+// (database/models/collections.js) with the same COALESCE order as `thumbnail`.
 async function normalizeCollectionAssetsForDelivery(collection) {
   const normalized = normalizeCollectionAssets(collection);
   if (!normalized) return normalized;
   return {
     ...normalized,
-    thumbnail: await maybeSignUploadUrl(normalized.thumbnail)
+    thumbnail: await maybeSignUploadUrl(
+      toIiifProxyUrl(normalized.thumbnail, normalized.thumbnail_document_id, 1, 'thumb')
+    )
   };
 }
 
@@ -79,6 +114,7 @@ module.exports = {
   normalizeDocumentAssets,
   normalizeCollectionAssets,
   normalizeDocumentAssetsForDelivery,
+  normalizeDocumentAssetsForListDelivery,
   normalizeCollectionAssetsForDelivery,
   maybeSignUploadUrl
 };

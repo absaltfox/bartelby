@@ -68,6 +68,125 @@ function run(hash) {
   return elements;
 }
 
+// Runs confirm-actions.js with every collection panel for id 7 (Edit,
+// Preview, Access and the IIIF source panel), the toggle buttons that open
+// them, and a document that records `collection-panel-change` events.
+function runWithToggles(hash) {
+  const elements = {
+    'edit-7': makePanel(['is-hidden']),
+    'preview-7': makePanel(['is-hidden']),
+    'access-7': makePanel(['is-hidden']),
+    'iiif-7': makePanel(['is-hidden']),
+    'collection-7': makePanel([])
+  };
+
+  function makeToggle(target) {
+    const handlers = [];
+    return {
+      dataset: { collectionId: '7', target },
+      addEventListener(type, fn) { if (type === 'click') handlers.push(fn); },
+      click() { handlers.forEach((fn) => fn({ target: this })); }
+    };
+  }
+
+  const toggles = {
+    iiif: makeToggle('iiif-7'),
+    iiifCancel: makeToggle('iiif-7'),
+    edit: makeToggle('edit-7'),
+    access: makeToggle('access-7')
+  };
+  const events = [];
+
+  function CustomEvent(type, init) {
+    this.type = type;
+    this.detail = init ? init.detail : undefined;
+  }
+
+  const document = {
+    getElementById(id) { return elements[id] || null; },
+    querySelectorAll(selector) {
+      return selector === '.js-collection-toggle' ? Object.values(toggles) : [];
+    },
+    addEventListener() {},
+    dispatchEvent(event) { events.push(event); return true; }
+  };
+
+  const sandbox = {
+    window: { location: { hash }, confirm() { return true; } },
+    document,
+    console,
+    CustomEvent,
+    HTMLFormElement: function () {}
+  };
+
+  const source = fs.readFileSync(
+    path.join(__dirname, '../../public/js/confirm-actions.js'),
+    'utf8'
+  );
+  vm.runInNewContext(source, sandbox, { filename: 'public/js/confirm-actions.js' });
+  return { elements, toggles, events };
+}
+
+function isOpen(panel) {
+  return !panel.classList.contains('is-hidden');
+}
+
+describe('IIIF source panel toggle and hash (issue #129)', () => {
+  test('#iiif-<id> opens the IIIF panel and scrolls to it', () => {
+    const { elements, events } = runWithToggles('#iiif-7');
+    expect(isOpen(elements['iiif-7'])).toBe(true);
+    expect(elements['iiif-7'].scrolled).toBe(true);
+    expect(isOpen(elements['access-7'])).toBe(false);
+    expect(events.map((e) => [e.type, e.detail])).toContainEqual(
+      ['collection-panel-change', { panelId: 'iiif-7', open: true }]
+    );
+  });
+
+  test('the "IIIF source" toggle opens its panel and closes the other open panels', () => {
+    const { elements, toggles } = runWithToggles('');
+    toggles.edit.click();
+    expect(isOpen(elements['edit-7'])).toBe(true);
+    toggles.iiif.click();
+    expect(isOpen(elements['iiif-7'])).toBe(true);
+    expect(isOpen(elements['edit-7'])).toBe(false);
+    expect(isOpen(elements['preview-7'])).toBe(false);
+    expect(isOpen(elements['access-7'])).toBe(false);
+  });
+
+  test('activating the toggle again, or the panel Cancel button, closes it', () => {
+    const { elements, toggles } = runWithToggles('');
+    toggles.iiif.click();
+    expect(isOpen(elements['iiif-7'])).toBe(true);
+    toggles.iiif.click();
+    expect(isOpen(elements['iiif-7'])).toBe(false);
+    toggles.iiif.click();
+    toggles.iiifCancel.click();
+    expect(isOpen(elements['iiif-7'])).toBe(false);
+  });
+
+  test('opening another panel of the collection closes the IIIF panel', () => {
+    const { elements, toggles } = runWithToggles('');
+    toggles.iiif.click();
+    toggles.access.click();
+    expect(isOpen(elements['iiif-7'])).toBe(false);
+    expect(isOpen(elements['access-7'])).toBe(true);
+  });
+
+  test('announces each open and close with a collection-panel-change event', () => {
+    const { toggles, events } = runWithToggles('');
+    toggles.iiif.click();
+    toggles.edit.click();
+    const changes = events
+      .filter((e) => e.type === 'collection-panel-change')
+      .map((e) => e.detail);
+    expect(changes).toEqual([
+      { panelId: 'iiif-7', open: true },
+      { panelId: 'edit-7', open: true },
+      { panelId: 'iiif-7', open: false }
+    ]);
+  });
+});
+
 describe('Collection panel hash routing (issue #56)', () => {
   test('#access-<id> opens the Access panel and scrolls to it', () => {
     const els = run('#access-7');

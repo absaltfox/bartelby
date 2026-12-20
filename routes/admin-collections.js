@@ -5,7 +5,7 @@ const router = express.Router();
 const { collectionsAsync, usersAsync, userCollectionAccessAsync, iiifSourcesAsync, settingsAsync } = require('../database/db');
 const { requireAdmin } = require('../middleware/auth');
 const { enqueueIiifCollectionTranscription } = require('../utils/iiif-bulk-transcription');
-const { normalizeCollectionAssets, normalizeDocumentAssets, normalizeCollectionAssetsForDelivery, normalizeDocumentAssetsForDelivery } = require('../utils/document-assets');
+const { normalizeCollectionAssets, normalizeDocumentAssets, normalizeCollectionAssetsForDelivery, normalizeDocumentAssetsForListDelivery } = require('../utils/document-assets');
 const audit = require('../utils/audit-log');
 const { asyncHandler } = require('../utils/async-handler');
 
@@ -36,7 +36,8 @@ router.get('/', asyncHandler(async (req, res) => {
   const adminList = await collectionsAsync.getAdminListView();
   const allCollections = await Promise.all(adminList.map(async (c) => ({
     ...(await normalizeCollectionAssetsForDelivery(c)),
-    documents: await Promise.all((c.documents || []).map(normalizeDocumentAssetsForDelivery)),
+    // Preview panel thumbnails: IIIF page 1 through the proxy at thumb size (#72).
+    documents: await Promise.all((c.documents || []).map(normalizeDocumentAssetsForListDelivery)),
     // IIIF sources connected to this collection. The api_key is a secret and is
     // NEVER passed to the template — only whether one is stored.
     iiifSources: (await iiifSourcesAsync.getByCollectionId(c.id)).map((s) => ({
@@ -189,6 +190,10 @@ router.post('/:id/delete', asyncHandler(async (req, res) => {
 // it into pure-reference documents. Corpus mutation stays admin-triggered
 // (docs/development-principles.md; project rule: no auto-run). MVP is UBC Open
 // Collections only — the generic IIIF-Collection adapter is Phase 2.
+//
+// Every IIIF action, on success or on an error, redirects to #iiif-<id> so the
+// page reopens the IIIF source panel the admin was working in
+// (public/js/confirm-actions.js hash routing; #129, FR7).
 
 // Connect a UBC Open Collections source (creates a queued iiif_source).
 router.post('/:id/iiif/connect', express.urlencoded({ extended: false }), asyncHandler(async (req, res) => {
@@ -200,7 +205,7 @@ router.post('/:id/iiif/connect', express.urlencoded({ extended: false }), asyncH
 
   if (isNaN(collectionId)) return res.redirect('/admin/collections?error=Invalid+collection');
   if (!collectionIdentifier) {
-    return res.redirect('/admin/collections?error=A+UBC+collection+identifier+is+required#collection-' + collectionId);
+    return res.redirect('/admin/collections?error=A+UBC+collection+identifier+is+required#iiif-' + collectionId);
   }
 
   try {
@@ -221,9 +226,9 @@ router.post('/:id/iiif/connect', express.urlencoded({ extended: false }), asyncH
       collectionIdentifier
       // api_key intentionally omitted from the audit log (secret)
     });
-    res.redirect('/admin/collections?saved=1#collection-' + collectionId);
+    res.redirect('/admin/collections?saved=1#iiif-' + collectionId);
   } catch (err) {
-    res.redirect('/admin/collections?error=' + encodeURIComponent(err.message) + '#collection-' + collectionId);
+    res.redirect('/admin/collections?error=' + encodeURIComponent(err.message) + '#iiif-' + collectionId);
   }
 }));
 
@@ -233,13 +238,13 @@ router.post('/:id/iiif/:sourceId/resync', asyncHandler(async (req, res) => {
   const sourceId = parseInt(req.params.sourceId, 10);
   const source = await iiifSourcesAsync.getById(sourceId);
   if (!source || source.collection_id !== collectionId) {
-    return res.redirect('/admin/collections?error=IIIF+source+not+found#collection-' + collectionId);
+    return res.redirect('/admin/collections?error=IIIF+source+not+found#iiif-' + collectionId);
   }
   const changed = await iiifSourcesAsync.resync(sourceId);
   if (changed) {
     audit.log('admin.iiif_source_resynced', { ...audit.reqContext(req), collectionId, sourceId });
   }
-  res.redirect('/admin/collections?saved=1#collection-' + collectionId);
+  res.redirect('/admin/collections?saved=1#iiif-' + collectionId);
 }));
 
 // JSON progress poll (mirrors import-job progress polling).
@@ -270,7 +275,7 @@ router.post('/:id/iiif/transcribe', asyncHandler(async (req, res) => {
 
   const defaultProvider = await settingsAsync.get('default_provider');
   if (!defaultProvider) {
-    return res.redirect('/admin/collections?error=Set+a+default+provider+before+transcribing#collection-' + collectionId);
+    return res.redirect('/admin/collections?error=Set+a+default+provider+before+transcribing#iiif-' + collectionId);
   }
 
   try {
@@ -288,9 +293,9 @@ router.post('/:id/iiif/transcribe', asyncHandler(async (req, res) => {
       documentCount: result.documentCount
     });
     res.redirect('/admin/collections?saved=1&queuedMode=iiif-transcribe&queuedCount='
-      + result.documentCount + '#collection-' + collectionId);
+      + result.documentCount + '#iiif-' + collectionId);
   } catch (err) {
-    res.redirect('/admin/collections?error=' + encodeURIComponent(err.message) + '#collection-' + collectionId);
+    res.redirect('/admin/collections?error=' + encodeURIComponent(err.message) + '#iiif-' + collectionId);
   }
 }));
 

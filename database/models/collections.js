@@ -38,6 +38,22 @@ function withExclusiveLockSync(fn) {
   }
 }
 
+// The id of the document whose page 1 is the collection `thumbnail`, in the
+// same COALESCE order: the preview document when it has an image, else the
+// newest document. Delivery needs it to turn an IIIF thumbnail into a proxy
+// URL (#72, FR2; utils/document-assets.js). A computed query column, not a
+// schema change. Used by every thumbnail query, sync and async alike
+// (docs/development-principles.md "Guards must be symmetric").
+const THUMBNAIL_DOCUMENT_ID_SQL = `
+           COALESCE(
+             (SELECT d.id FROM documents d
+              WHERE d.id = c.preview_document_id AND d.image_path IS NOT NULL),
+             (SELECT d.id FROM documents d
+              INNER JOIN document_collections dc ON d.id = dc.document_id
+              WHERE dc.collection_id = c.id
+              ORDER BY d.created_at DESC LIMIT 1)
+           ) AS thumbnail_document_id`;
+
 // Shared SELECT skeleton for the public/auth/admin landing-page queries.
 // Each visibility variant appends its own WHERE clause and ORDER BY so the
 // filter runs in SQL instead of being applied in JS.
@@ -69,7 +85,7 @@ function thumbnailsBaseSelect() {
               INNER JOIN document_collections dc ON d.id = dc.document_id
               WHERE dc.collection_id = c.id
               ORDER BY d.created_at DESC LIMIT 1)
-           ) AS thumbnail
+           ) AS thumbnail,${THUMBNAIL_DOCUMENT_ID_SQL}
     FROM collections c
   `;
 }
@@ -93,7 +109,7 @@ const collections = {
                 INNER JOIN document_collections dc ON d.id = dc.document_id
                 WHERE dc.collection_id = c.id
                 ORDER BY d.created_at DESC LIMIT 1)
-             ) as thumbnail
+             ) as thumbnail,${THUMBNAIL_DOCUMENT_ID_SQL}
       FROM collections c
       ORDER BY c.name
     `);
@@ -182,7 +198,7 @@ const collectionsAsync = {
                 INNER JOIN document_collections dc ON d.id = dc.document_id
                 WHERE dc.collection_id = c.id
                 ORDER BY d.created_at DESC LIMIT 1)
-             ) as thumbnail
+             ) as thumbnail,${THUMBNAIL_DOCUMENT_ID_SQL}
       FROM collections c
       ORDER BY c.name
     `);
@@ -243,7 +259,7 @@ const collectionsAsync = {
                 INNER JOIN document_collections dc ON d.id = dc.document_id
                 WHERE dc.collection_id = c.id
                 ORDER BY d.created_at DESC LIMIT 1)
-             ) AS thumbnail
+             ) AS thumbnail,${THUMBNAIL_DOCUMENT_ID_SQL}
       FROM collections c
       ORDER BY c.name
     `);

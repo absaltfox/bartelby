@@ -33,13 +33,18 @@ function itemIdToManifestUrl(collection, itemId, presentationBase = IIIF_PRESENT
 // DERIVE the image id from the item id + canvas order rather than trusting the
 // manifest's declared service['@id'] (which utils/iiif/parser.js buildImageUrl
 // uses for generic, spec-compliant sources).
-function buildItemImageServiceBase(collection, itemId, canvasIndex, imageBase = IIIF_HOST) {
+//
+// The image host defaults to UBC_OC_IMAGE_BASE (config.iiif.ubcImageBase),
+// read at call time: the IIIF image proxy only fetches stored URLs on that same
+// origin, so the importer and the proxy cannot drift apart (#72, FR4; DEPLOY.md
+// "IIIF images"). The presentation (manifest) host above is unchanged.
+function buildItemImageServiceBase(collection, itemId, canvasIndex, imageBase = config.iiif.ubcImageBase) {
   const dashed = String(itemId).replace(/\./g, '-');
   const page = String(canvasIndex).padStart(4, '0');
   return `${String(imageBase).replace(/\/+$/, '')}/image/cdm.${collection}.${dashed}.${page}`;
 }
 
-function buildItemImageUrl(collection, itemId, canvasIndex, size = 'full', imageBase = IIIF_HOST) {
+function buildItemImageUrl(collection, itemId, canvasIndex, size = 'full', imageBase = config.iiif.ubcImageBase) {
   return `${buildItemImageServiceBase(collection, itemId, canvasIndex, imageBase)}/full/${size}/0/default.jpg`;
 }
 
