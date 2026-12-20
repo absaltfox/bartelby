@@ -21,11 +21,21 @@
     - authorityListPath: function(params) -> URL string for sort/page links
   Locals (optional):
     - urlPrefix: action URL prefix (default '/admin/knowledge')
+    - authorityHref: base for authority detail links (default
+      urlPrefix + '/authorities/'). Pass null to drop the detail links: no
+      manager-visible authority page exists, so the manage surface renders
+      names as plain text (#125 FR8, Q5).
+    - loadError: true when the list query failed; renders the error state
+      instead of the empty state (#126 FR3)
 %>
 <%
   const _urlPrefix = (typeof urlPrefix !== 'undefined' && urlPrefix) ? urlPrefix : '/admin/knowledge';
+  const _authorityHref = (typeof authorityHref === 'undefined') ? (_urlPrefix + '/authorities/') : authorityHref;
+  const _loadError = (typeof loadError !== 'undefined') && !!loadError;
 %>
-  <% if (authorities.length === 0) { %>
+  <% if (_loadError) { %>
+    <div class="alert alert-error" role="alert" data-knowledge-load-error>Couldn't load the authorities. Try again.</div>
+  <% } else if (authorities.length === 0) { %>
     <div class="empty-state">
       <p>No authorities found<% if (q) { %> for "<%= q %>"<% } %><% if (typeFilter) { %> with type "<%= typeFilter %>"<% } %>.</p>
     </div>
@@ -80,14 +90,18 @@
                 <td><input type="checkbox" class="authority-cb" name="authority_ids" value="<%= authority.id %>" data-authority-checkbox></td>
                 <td><span class="entity-type-badge entity-type-<%= authority.authority_type %>"><%= authority.authority_type %></span></td>
                 <td>
-                  <strong><a href="<%= _urlPrefix %>/authorities/<%= authority.id %>"><%= authority.canonical_name %></a></strong>
+                  <% if (_authorityHref) { %>
+                    <strong><a href="<%= _authorityHref %><%= authority.id %>"><%= authority.canonical_name %></a></strong>
+                  <% } else { %>
+                    <strong><%= authority.canonical_name %></strong>
+                  <% } %>
                   <% if (authority.description) { %>
                     <div class="muted"><%= authority.description %></div>
                   <% } %>
                 </td>
                 <td><%= authority.member_count || 0 %></td>
                 <td><%= authority.document_count || 0 %></td>
-                <td><a href="<%= _urlPrefix %>/authorities/<%= authority.id %>" class="btn-secondary btn-sm">Open</a></td>
+                <td><% if (_authorityHref) { %><a href="<%= _authorityHref %><%= authority.id %>" class="btn-secondary btn-sm">Open</a><% } %></td>
               </tr>
             <% }) %>
           </tbody>

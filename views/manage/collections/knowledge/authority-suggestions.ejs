@@ -6,6 +6,10 @@
   Per docs/superpowers/specs/2026-06-26-collection-scoped-knowledge-workbench-design.md
   (List + queue pages) and docs/superpowers/plans/2026-06-26-collection-
   scoped-knowledge-workbench.md (Task 3.6).
+
+  #125: entity links go to the reader page (/entities/:id) and authority
+  links are dropped for non-admins, since no manager-visible authority page
+  exists (FR8, Q5).
 %>
 <%- include('../../../partials/header', { pageTitle, query: '' }) %>
 
@@ -22,13 +26,16 @@
 
     <%- include('../../../partials/knowledge/authority-suggestions-list', {
       suggestions,
+      loadError,
       decisionUnits,
       status,
       matchMethodFilter,
       nextCursor,
       groupedTruncated,
       groupedTotalUnits,
-      urlPrefix
+      urlPrefix,
+      entityHref: '/entities/',
+      authorityHref: isAdmin ? '/admin/knowledge/authorities/' : null
     }) %>
   </section>
 </div>
@@ -37,11 +44,31 @@
   authority-suggestions-list carries bulk toolbar + per-card decision
   buttons wired by /js/admin-authority-suggestions.js. Without the
   bootstrap + script tags the queue renders but clicks silently no-op.
-  Bulk POSTs land on the admin endpoints, which PR 4 relaxed to accept
-  collection managers.
+  Every endpoint is this collection's manage route
+  (routes/manage-knowledge-actions.js), which checks each suggestion is in
+  the collection. The manage queue has no load-more cursor and no grouped
+  disambiguation cards, so `list` and the disambiguation URLs are absent
+  and those features stay off. /js/fetch-result.js, which the script uses
+  to word a 403, loads in the shared header.
 %>
 <script type="application/json" id="suggestions-bootstrap">
-  <%- JSON.stringify({ status: status, matchMethodFilter: matchMethodFilter, pageSize: pageSize }).replace(/</g, '\\u003c') %>
+  <%- JSON.stringify({
+    status: status,
+    matchMethodFilter: matchMethodFilter,
+    pageSize: pageSize,
+    urls: {
+      approve: urlPrefix + '/authorities/suggestions/{id}/approve',
+      reject: urlPrefix + '/authorities/suggestions/{id}/reject',
+      bulkApprove: urlPrefix + '/authorities/suggestions/bulk/approve',
+      bulkReject: urlPrefix + '/authorities/suggestions/bulk/reject',
+      context: urlPrefix + '/authorities/suggestions/context.json',
+      list: null,
+      disambiguationApprove: null,
+      disambiguationNewAuthority: null,
+      entityHrefBase: '/entities/',
+      authorityHrefBase: isAdmin ? '/admin/knowledge/authorities/' : null
+    }
+  }).replace(/</g, '\\u003c') %>
 </script>
 <script src="/js/admin-authority-suggestions.js"></script>
 

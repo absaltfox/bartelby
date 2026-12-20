@@ -8,6 +8,11 @@
   (List + queue pages, Shell composition) and
   docs/superpowers/plans/2026-06-26-collection-scoped-knowledge-workbench.md
   (Task 3.6).
+
+  #125/#126: the page carries the live-message region and the preview and
+  bulk-delete modals the page scripts need, as the admin queue does
+  (docs/ui-template-standards.md "Evidence preview modal", "Feedback
+  States"), and every URL in its configuration is a manage URL (FR8).
 %>
 <%- include('../../../partials/header', { pageTitle, query: '' }) %>
 
@@ -22,8 +27,12 @@
       <p class="subtitle">Approve, reject, or revisit extracted evidence scoped to this collection.</p>
     </header>
 
+    <%- include('../../../partials/flash-alerts', { flashes }) %>
+    <div class="alert is-hidden" data-review-live-message role="status" aria-live="polite" data-testid="review-live-message"></div>
+
     <%- include('../../../partials/knowledge/review-extractions-list', {
       reviewItems,
+      loadError,
       approvalStatus,
       reviewKind,
       reviewKindLabel,
@@ -31,25 +40,31 @@
       totalPages,
       currentPage,
       csrfToken,
-      urlPrefix
+      urlPrefix,
+      isAdmin
     }) %>
   </section>
 </div>
+
+<%- include('../../../partials/knowledge/review-bulk-delete-modal') %>
+<%- include('../../../partials/knowledge/review-preview-modal') %>
 
 <%#
   The review-extractions list partial carries data-attribute hooks
   (data-review-preview-trigger, data-review-action-form) and the bulk
   toolbar that /js/review-extractions.js and /js/review-extractions-bulk.js
-  drive. Without these scripts the preview overlay never opens and bulk
-  selection is a dead UI. Bulk URLs point at the admin endpoints because
-  the manage router does not (yet) mount its own bulk routes — PR 4
-  relaxed the admin endpoints to accept collection managers, so a
-  manager's request lands on the same handler an admin would hit.
+  drive. The bulk URLs are this collection's manage routes
+  (routes/manage-knowledge-actions.js), which check every id is in the
+  collection. Preview-context entity links go to the reader page
+  (/entities/:id); authority links are omitted for non-admins, since no
+  manager-visible authority page exists (#125 FR8, Q5).
 %>
 <script id="review-extractions-config" type="application/json"><%- JSON.stringify({
-  bulkApproveUrl: '/admin/knowledge/review-extractions/bulk/approve',
-  bulkRejectUrl: '/admin/knowledge/review-extractions/bulk/reject',
-  bulkDeleteUrl: '/admin/knowledge/review-extractions/bulk/delete',
+  bulkApproveUrl: urlPrefix + '/review-extractions/bulk/approve',
+  bulkRejectUrl: urlPrefix + '/review-extractions/bulk/reject',
+  bulkDeleteUrl: urlPrefix + '/review-extractions/bulk/delete',
+  entityHrefBase: '/entities/',
+  authorityHrefBase: isAdmin ? '/admin/knowledge/authorities/' : null,
   csrfToken: typeof csrfToken !== 'undefined' ? csrfToken : null
 }).replace(/</g, '\\u003c') %></script>
 <script src="/js/review-extractions.js"></script>

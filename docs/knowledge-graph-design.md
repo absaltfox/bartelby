@@ -1085,6 +1085,79 @@ the hide-unavailable-actions rule, but the predicate is the primary
 defense — the POST endpoints reject out-of-scope requests with the same
 shape as not-found so existence is not disclosed.
 
+The `/admin` routes stay admin-only in the running app (`server.js` mounts
+`/admin` behind `requireAdmin`), so the relaxed predicates above are reached
+by admins only. Collection managers curate through the collection-scoped
+manage routes instead (#125).
+
+#### Manage knowledge routes (collection-scoped)
+
+`routes/manage-knowledge-actions.js` is mounted inside
+`routes/manage-knowledge.js`, under
+`/manage/collections/:collectionId/knowledge`, after
+`requireCollectionRole('manager')`. Every action therefore passes
+`requireAdminOrManager`, then the manager role on the collection in the URL,
+then an **item-in-collection** check. The check is one SQL query per kind in
+`database/models/collection-scope.js`, applied through
+`middleware/collection-scope.js` and shared by the single, bulk and inverse
+actions:
+
+| Kind | In collection C when |
+|---|---|
+| Citation | its own `document_id` is in C |
+| Entity | it has at least one citation from a document in C |
+| Authority suggestion | its entity is in C |
+| Phrase target | an annotation with that normalized phrase sits in a document in C |
+| Authority (merge/delete) | it is **wholly in C**: it has linked entities, they carry at least one citation, and every citation of every linked entity (entity, relationship and date-expression citations) comes from a document in C |
+
+A document in several collections counts for each (see "Multi-collection
+document consequence" below).
+
+- **Multi-collection entities.** An entity, or an authority suggestion for
+  it, counts as in a collection when **any one** of its citations comes from
+  a document in that collection (requirements Q4); it does not have to be
+  cited only there. A manager of that collection can therefore change an
+  entity that another collection also cites: confirm or reject its
+  citations in their own documents, approve or reject its authority
+  suggestions, and make it a promote-existing target. Authority merge and
+  delete are stricter: they need the authority to be **wholly in** the
+  collection, as in the table above.
+
+- **Not found, not forbidden.** An out-of-scope item, a missing item and a
+  malformed id get the same answer: 404 JSON `{ error: 'Not found.', code:
+  'not_found' }` for background requests, otherwise the 404 page. A bulk
+  request with any out-of-scope id is refused whole, before any write.
+- **Routes.** Review confirm/reject/delete (single and bulk) and the passage
+  preview; authority-suggestion approve/reject (single and bulk) and
+  `context.json`, which leaves out-of-scope ids as it would nonexistent ones;
+  phrase-target promote and promote-existing, narrowed to C's documents
+  (promote-existing also requires the target entity to be in C); the
+  typeahead entity search, limited to C's entities; authority bulk merge and
+  delete.
+- **Authority merge and delete for managers.** This relaxes the
+  "authority-side actions remain admin-only" split above for one case: a
+  manager may merge or delete authorities that are **wholly in** the
+  collection. Every selected authority, the one kept in a merge included,
+  is checked inside the same `db.withTransactionAsync` as the write, so a
+  citation or link added between check and write cannot slip through. An
+  authority with no linked entities, or no citations, is never wholly in a
+  collection, so only admins can act on it. `returnTo` is accepted only
+  when it is this collection's manage authorities list.
+- **Still admin-only.** Authority rename and canonical-field edits,
+  phrase-target suppressions (global by schema), and the admin-side curator
+  predicates.
+- **Shared logic.** The action bodies live in
+  `utils/knowledge-curation-actions.js`, called by both the admin and the
+  manage handlers, so the JSON shapes match. The manage review responses
+  carry status counts for C only.
+- **Audit.** Every manage mutation logs a `manage.*` event (for example
+  `manage.citation_confirmed`, `manage.citations_bulk_approved`,
+  `manage.authority_suggestion_approved`, `manage.sentiment_phrase_promoted`,
+  `manage.authorities_bulk_merged`) with `audit.reqContext(req)`,
+  `collectionId` and `surface: 'manage'`. The phrase-target events, and the
+  promoted entity's `promoted_from_phrase`, record the normalized phrase the
+  scope check matched, never the free-form posted `phrase`.
+
 ### Multi-collection document consequence
 
 When a document D belongs to collections A and B, a manager on either A

@@ -718,6 +718,31 @@ Examples:
 
 Do not keep these as inline `<script>` blocks inside partials.
 
+### Shared knowledge page scripts take URLs from page configuration
+
+A page script shared by the admin knowledge pages and the collection-scoped
+manage pages (`public/js/review-extractions.js`,
+`public/js/admin-authority-suggestions.js`) takes every endpoint and link
+URL from the page's `application/json` configuration block
+(`#review-extractions-config`, the `urls` object in
+`#suggestions-bootstrap`), never from a literal `/admin/` path. Each page
+supplies its own surface's URLs; a missing endpoint disables that feature
+and a null link base renders plain text, so a manager never gets a link or
+call to a route they cannot open (#125).
+`tests/unit/knowledge-scripts-no-admin-literals.test.js` enforces this, and
+`tests/integration/manage-knowledge-links.test.js` checks that no manage
+knowledge page renders an `/admin/` URL for a manager. The shared list
+partials take their link bases as locals in the same way (`entityHref`,
+`authorityHref`; null drops the link). A link base alone does not make a
+target openable: the manage Entities page links an entity to its public
+`/entities/<id>` page only when the entity has an approved citation in a
+document of the collection (the public page's visibility gate in
+`routes/entities.js`). The route marks each listed entity with
+`has_public_page`, and `views/partials/knowledge/entities-list.ejs` shows an
+entity marked `false` as its name without a link, no "Open" button, and a
+muted "No approved evidence yet" note. An entity with no marker (the admin
+entities page) keeps its links.
+
 ### Polling
 
 Page JS must not call `setInterval` or a self-rescheduling `setTimeout`
@@ -1282,8 +1307,18 @@ Structure:
     authority memberships)
   - A footer (`div.review-preview-footer`) with a link to open the full document
 
-**Canonical example:** `views/admin/review-extractions.ejs` (lines 107–145)
-with backing JS at `public/js/review-extractions.js`.
+**Canonical example:** the shared partial
+`views/partials/knowledge/review-preview-modal.ejs`, with backing JS at
+`public/js/review-extractions.js`.
+
+Wherever the review-extractions queue renders (the admin queue and the
+collection-scoped manage queue), the page MUST include that partial and the
+live-message region `<div class="alert is-hidden" data-review-live-message
+role="status" aria-live="polite">`. `review-extractions.js` does nothing when
+either is missing: per-card success and failure messages are invisible and
+"Preview Passage" opens nothing (#125). Pages with the bulk toolbar also
+include `views/partials/knowledge/review-bulk-delete-modal.ejs`, which
+`review-extractions-bulk.js` opens before a bulk delete.
 
 Do not invent a new preview modal for future review queues. Reuse this pattern
 for sentiment review, phrase-target review, authority-suggestion review, and any
@@ -1318,6 +1353,12 @@ Every empty state should answer:
 - what the user can do next
 
 The call to action must match the user role and context.
+
+An empty state is only for an empty result. When the list query fails, the
+page shows an error state instead (`<div class="alert alert-error"
+role="alert" data-knowledge-load-error>Couldn't load … Try again.</div>` in
+the shared knowledge list partials, driven by a `loadError` local) and the
+route logs the error; a failure must never read as "nothing waiting" (#126).
 
 ## Feedback States
 

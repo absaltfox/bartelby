@@ -22,6 +22,27 @@
     var previewDocumentLink = document.getElementById('review-preview-document-link');
     var previewContext = document.getElementById('review-preview-context');
     var activePreviewTrigger = null;
+    var config = readConfig();
+
+    // Link bases come from the page's #review-extractions-config block, so
+    // the same script serves the admin and manage queues. A missing or null
+    // base renders plain text instead of a link the viewer cannot open
+    // (#125 FR8; docs/ui-template-standards.md, shared knowledge scripts).
+    function readConfig() {
+      var node = document.getElementById('review-extractions-config');
+      if (!node) return {};
+      try {
+        return JSON.parse(node.textContent || '{}') || {};
+      } catch (err) {
+        return {};
+      }
+    }
+
+    function linkOrText(base, id, label) {
+      var text = escapeHtml(label);
+      if (!base || id === null || id === undefined || id === '') return text;
+      return '<a href="' + escapeHtml(base + encodeURIComponent(id)) + '">' + text + '</a>';
+    }
 
     function getCsrfToken() {
       var meta = document.querySelector('meta[name="csrf-token"]');
@@ -255,7 +276,7 @@
         + '</div>'
         + '<details class="review-preview-context-section" open><summary>Co-extracted entities</summary>'
         + renderList(context.coEntities, function(entity) {
-          return '<a href="/admin/knowledge/entities/' + encodeURIComponent(entity.id) + '">' + escapeHtml(entity.canonicalName) + '</a> <span>(' + escapeHtml(entity.entityType) + ')</span>';
+          return linkOrText(config.entityHrefBase, entity.id, entity.canonicalName) + ' <span>(' + escapeHtml(entity.entityType) + ')</span>';
         }, 'No other entities found in this document.')
         + '</details>'
         + '<details class="review-preview-context-section"><summary>Related relationships</summary>'
@@ -266,10 +287,10 @@
         + '<details class="review-preview-context-section"><summary>Authority memberships</summary>'
         + renderList(context.authorityMemberships, function(row) {
           var authority = row.authorityId
-            ? '<a href="/admin/knowledge/authorities/' + encodeURIComponent(row.authorityId) + '">' + escapeHtml(row.authorityName) + '</a>'
+            ? linkOrText(config.authorityHrefBase, row.authorityId, row.authorityName)
             : 'No authority yet';
           var aliases = row.aliases && row.aliases.length ? ' · aliases: ' + row.aliases.map(escapeHtml).join(', ') : '';
-          return '<a href="/admin/knowledge/entities/' + encodeURIComponent(row.entityId) + '">' + escapeHtml(row.entityName) + '</a>: ' + authority + aliases;
+          return linkOrText(config.entityHrefBase, row.entityId, row.entityName) + ': ' + authority + aliases;
         }, 'No authority context found.')
         + '</details>';
     }

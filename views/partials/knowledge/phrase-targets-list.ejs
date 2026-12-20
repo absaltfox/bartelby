@@ -25,12 +25,21 @@
       decision by schema). Non-admin managers can still promote in the
       active tab; the suppression controls are hidden per the
       hide-unavailable-actions rule.
+    - canSuppress: whether to render the suppression forms (default:
+      isAdmin). The manage surface passes false even for admins, because
+      suppression routes exist only under /admin (#125 FR6, FR8).
+    - loadError: true when the list query failed; renders the error state
+      instead of the empty state (#126 FR3)
 %>
 <%
   const _urlPrefix = (typeof urlPrefix !== 'undefined' && urlPrefix) ? urlPrefix : '/admin/knowledge';
   const _isAdmin = (typeof isAdmin === 'undefined') ? true : !!isAdmin;
+  const _canSuppress = (typeof canSuppress === 'undefined') ? _isAdmin : !!canSuppress;
+  const _loadError = (typeof loadError !== 'undefined') && !!loadError;
 %>
-  <% if (tab === 'active') { %>
+  <% if (_loadError) { %>
+      <div class="alert alert-error" role="alert" data-knowledge-load-error>Couldn't load the phrase targets. Try again.</div>
+  <% } else if (tab === 'active') { %>
       <% if (!aggregated.length) { %>
         <div class="empty-state">
           <p>No active phrase targets right now.</p>
@@ -76,7 +85,7 @@
                 <td><span class="status-badge status-trace"><%= p.suggestedType %></span></td>
                 <td class="col-actions">
                   <div class="table-actions">
-                    <% if (_isAdmin) { %>
+                    <% if (_canSuppress) { %>
                       <form method="POST" action="<%= _urlPrefix %>/sentiment/phrase-targets/suppressions" class="inline-form">
                         <input type="hidden" name="_csrf" value="<%= csrfToken %>">
                         <input type="hidden" name="phrase" value="<%= p.phraseDisplay %>">
@@ -210,7 +219,7 @@
                 <td><%= s.created_at %></td>
                 <td class="col-actions">
                   <div class="table-actions">
-                    <% if (_isAdmin) { %>
+                    <% if (_canSuppress) { %>
                       <form method="POST" action="<%= _urlPrefix %>/sentiment/phrase-targets/suppressions/<%= s.id %>/delete" class="inline-form">
                         <input type="hidden" name="_csrf" value="<%= csrfToken %>">
                         <input type="hidden" name="tab" value="suppressed">

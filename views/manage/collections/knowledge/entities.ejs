@@ -5,6 +5,9 @@
 
   Per docs/superpowers/specs/2026-06-26-collection-scoped-knowledge-workbench-design.md
   (List + queue pages, Data flow and query scoping — Entities list).
+
+  #125 FR8: entity links go to the reader page (/entities/:id); no manage
+  entity detail page exists (Q5).
 %>
 <%- include('../../../partials/header', { pageTitle, query: '' }) %>
 
@@ -34,6 +37,8 @@
 
     <%- include('../../../partials/knowledge/entities-list', {
       entities,
+      loadError,
+      entityHref: '/entities/',
       q,
       typeFilter,
       totalCount,

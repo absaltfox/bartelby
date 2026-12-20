@@ -111,8 +111,26 @@
   }) %>
 </div>
 
+<%# /js/admin-authority-suggestions.js takes every endpoint and link URL from
+    `urls`; the shared script holds no /admin/ path (#125 FR8). %>
 <script type="application/json" id="suggestions-bootstrap">
-  <%- JSON.stringify({ status: status, matchMethodFilter: matchMethodFilter, pageSize: pageSize }).replace(/</g, '\\u003c') %>
+  <%- JSON.stringify({
+    status: status,
+    matchMethodFilter: matchMethodFilter,
+    pageSize: pageSize,
+    urls: {
+      approve: '/admin/knowledge/authorities/suggestions/{id}/approve',
+      reject: '/admin/knowledge/authorities/suggestions/{id}/reject',
+      bulkApprove: '/admin/knowledge/authorities/suggestions/bulk/approve',
+      bulkReject: '/admin/knowledge/authorities/suggestions/bulk/reject',
+      context: '/admin/knowledge/authorities/suggestions/context.json',
+      list: '/admin/knowledge/authorities/suggestions.json',
+      disambiguationApprove: '/admin/knowledge/authorities/suggestions/disambiguation/{entityId}/approve',
+      disambiguationNewAuthority: '/admin/knowledge/authorities/suggestions/disambiguation/{entityId}/new-authority',
+      entityHrefBase: '/admin/knowledge/entities/',
+      authorityHrefBase: '/admin/knowledge/authorities/'
+    }
+  }).replace(/</g, '\\u003c') %>
 </script>
 <script src="/js/admin-authority-suggestions.js"></script>
 

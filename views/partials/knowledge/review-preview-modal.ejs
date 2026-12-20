@@ -1,0 +1,49 @@
+<%#
+  Evidence preview modal for the review-extractions queue.
+
+  Required wherever the review queue renders (admin and manage), because
+  /js/review-extractions.js opens it from each card's "Preview Passage"
+  trigger and does nothing when it is missing (#125 FR4.1). Moved out of
+  views/admin/review-extractions.ejs so both pages render the same markup.
+
+  Per docs/ui-template-standards.md ("Evidence preview modal").
+%>
+<div class="modal-overlay is-hidden" id="review-preview-modal" role="dialog" aria-modal="true" aria-labelledby="review-preview-modal-title" data-testid="review-preview-modal">
+  <div class="modal-dialog review-preview-modal-dialog">
+    <div class="modal-header">
+      <div class="review-preview-modal-heading">
+        <p class="kg-panel-eyebrow">Passage Preview</p>
+        <h3 id="review-preview-modal-title">Document preview</h3>
+      </div>
+      <button type="button" class="modal-close" id="review-preview-modal-close" aria-label="Close" data-testid="review-preview-modal-close">&times;</button>
+    </div>
+    <div class="modal-body review-preview-modal-body">
+      <div class="review-preview-meta" id="review-preview-meta"></div>
+      <div class="review-preview-layout">
+        <section class="review-preview-panel">
+          <div class="review-preview-panel-header">
+            <h4>Original document</h4>
+            <span class="review-preview-page-label" id="review-preview-page-label"></span>
+          </div>
+          <div class="review-preview-image-wrap" id="review-preview-image-wrap">
+            <p class="muted">Loading image preview…</p>
+          </div>
+        </section>
+        <section class="review-preview-panel">
+          <div class="review-preview-panel-header">
+            <h4>Transcript context</h4>
+            <span class="review-preview-transcript-label" id="review-preview-transcript-label"></span>
+          </div>
+          <div class="review-preview-transcript" id="review-preview-transcript">
+            <p class="muted">Loading transcript preview…</p>
+          </div>
+          <p class="review-preview-passage-note" id="review-preview-passage-note"></p>
+        </section>
+      </div>
+      <div class="review-preview-context" id="review-preview-context"></div>
+      <div class="review-preview-footer">
+        <a href="#" class="btn-secondary btn-sm" id="review-preview-document-link" target="_blank" rel="noopener" data-testid="review-preview-document-link">Open full document</a>
+      </div>
+    </div>
+  </div>
+</div>

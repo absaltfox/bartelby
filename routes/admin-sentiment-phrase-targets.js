@@ -3,18 +3,11 @@
 const express = require('express');
 const router = express.Router();
 const { requireAdmin } = require('../middleware/auth');
-const { requireCurate } = require('../middleware/curator-permissions');
 const { asyncHandler } = require('../utils/async-handler');
 const audit = require('../utils/audit-log');
 const db = require('../database/db');
 const { suggestEntityType } = require('../utils/sentiment-phrase-typing');
-const { EXTRACTION_METHODS, CITATION_APPROVAL_STATUSES } = require('../utils/knowledge-approval');
-
-// Phrase targets can promote to any entity type except 'date'. 'date' nodes
-// represent calendar moments populated by the date_expressions pipeline;
-// they don't correspond to sentiment phrase targets. Matches the dropdown in
-// views/admin/sentiment-phrase-targets.ejs.
-const ENTITY_TYPES = ['person', 'place', 'event', 'organization', 'topic', 'artifact', 'claim', 'role'];
+const curationActions = require('../utils/knowledge-curation-actions');
 
 // PR 4 — collection-scoped knowledge workbench, security-critical surface.
 // Per docs/superpowers/specs/2026-06-26-collection-scoped-knowledge-workbench-design.md
@@ -23,10 +16,15 @@ const ENTITY_TYPES = ['person', 'place', 'event', 'organization', 'topic', 'arti
 // corpus. When a collection-manager promotes a phrase, the UPDATE must
 // be SCOPED — annotations of the same normalized phrase in other
 // collections must remain untouched. We achieve scoping by restricting
-// the candidate annotation set up front (the existing handler then
+// the candidate annotation set up front (the shared promote action then
 // updates only the annotations in that set, naturally honoring the
 // scope) and by attaching req.curatorAllowedCollectionIds to the
-// annotation fetch via the new scopeCollectionIds parameter.
+// annotation fetch via the scopeCollectionIds parameter.
+//
+// The promote bodies (annotation lookup, entity create/update, retarget and
+// citation create) live in utils/knowledge-curation-actions.js, shared with
+// the collection-scoped manage routes (#125, Q1 A); the responses and audit
+// events here are unchanged (FR9).
 //
 // Suppression endpoints stay admin-only. Per the table schema (see
 // database/migrations.js v50 sentiment_phrase_suppressions), suppression
@@ -83,61 +81,6 @@ function listPath(context = {}, extra = {}) {
     if (value != null && value !== '' && key !== 'tab') params.set(key, String(value));
   });
   return path('?' + params.toString());
-}
-
-// Returns annotations matching the normalized phrase. The optional `scope`
-// supports:
-//   - collectionId: form-supplied single-collection narrowing (existing
-//     behavior; admin or manager can pass it to focus the promotion).
-//   - scopeCollectionIds: SECURITY-critical, supplied by the
-//     requireCurate middleware when a non-admin manager is acting. The
-//     UPDATE candidate set is restricted to documents in this
-//     collection-id list. Admins do NOT pass this — admin path is
-//     corpus-wide per spec.
-//   - polarity: optional polarity narrowing.
-async function getScopedPhraseAnnotations(phrase, scope = {}) {
-  const normalized = scope.phraseNormalized || (db.normalizeSentimentPhrase
-    ? db.normalizeSentimentPhrase(phrase)
-    : String(phrase || '').trim().toLowerCase().replace(/\s+/g, ' '));
-  const filters = [];
-  const params = [normalized];
-  if (scope.collectionId) {
-    filters.push('AND document_id IN (SELECT document_id FROM document_collections WHERE collection_id = ?)');
-    params.push(Number(scope.collectionId));
-  }
-  if (Array.isArray(scope.scopeCollectionIds) && scope.scopeCollectionIds.length) {
-    const placeholders = scope.scopeCollectionIds.map(() => '?').join(',');
-    filters.push(`AND document_id IN (SELECT document_id FROM document_collections WHERE collection_id IN (${placeholders}))`);
-    params.push(...scope.scopeCollectionIds);
-  }
-  if (scope.polarity) {
-    filters.push('AND polarity = ?');
-    params.push(scope.polarity);
-  }
-  // D6 (2026-07-04 review): the match key MUST be the shared SQL normalizer.
-  // The previous inline LOWER(RTRIM(TRIM(...))) lacked whitespace collapse,
-  // so annotations with doubled spaces were counted by the listing (which
-  // collapses) but missed here — "re-target N annotations" delivered fewer.
-  return await db.allAsync(`
-    SELECT id, transcript_id, document_id, span_start, span_end, evidence_excerpt,
-           target_phrase, emotion_phrase_verbatim
-    FROM sentiment_annotations
-    WHERE target_kind = 'phrase'
-      AND ${db.normalizeSentimentPhraseSql('target_phrase')} = ?
-      ${filters.join('\n')}
-  `, params);
-}
-
-// D4 (2026-07-04 review): a promotion citation's passage_text must be a
-// literal transcript substring at the claimed span — never the LLM's
-// target phrase, which is a paraphrase ("his clerical duties") that
-// generally appears nowhere in the transcript. The annotation's
-// emotion_phrase_verbatim IS the transcript slice at [span_start, span_end)
-// by the parser's span-resolution invariant, so text and offsets agree.
-// The promoted phrase itself is recorded on the entity's properties
-// (promoted_from_phrase) and in the audit log, not as evidence.
-function citationEvidenceFor(ann) {
-  return ann.emotion_phrase_verbatim || ann.evidence_excerpt || '';
 }
 
 router.get('/', requireAdmin, asyncHandler(async (req, res) => {
@@ -281,10 +224,6 @@ router.post('/promote', express.urlencoded({ extended: false }), requireCuratePh
   const entityType = String(req.body.entity_type || '').trim();
   const canonicalName = String(req.body.canonical_name || '').trim();
 
-  if (!phrase) return res.redirect(errBack('Phrase is required.'));
-  if (!ENTITY_TYPES.includes(entityType)) return res.redirect(errBack('Invalid entity type.'));
-  if (!canonicalName) return res.redirect(errBack('Canonical name is required.'));
-
   const scope = parsePromotionScope(req.body);
   scope.phraseNormalized = String(req.body.phrase_normalized || '').trim();
   // SECURITY-CRITICAL — see file-header comment and spec § "Phrase-target
@@ -292,71 +231,28 @@ router.post('/promote', express.urlencoded({ extended: false }), requireCuratePh
   // collection-manager, the predicate middleware attaches
   // req.curatorAllowedCollectionIds. We narrow the candidate annotation
   // set to documents in those collections so the per-annotation UPDATE
-  // loop below cannot touch other curators' rows. Admins do not pass
+  // loop cannot touch other curators' rows. Admins do not pass
   // scopeCollectionIds — the admin path is corpus-wide.
   if (req.user.role !== 'admin' && Array.isArray(req.curatorAllowedCollectionIds)) {
     scope.scopeCollectionIds = req.curatorAllowedCollectionIds;
   }
-  const annotations = await getScopedPhraseAnnotations(phrase, scope);
 
-  if (!annotations.length) {
-    return res.redirect(errBack('No matching phrase annotations to re-target.'));
-  }
+  const result = await curationActions.promotePhrase({
+    phrase,
+    entityType,
+    canonicalName,
+    scope,
+    userId: req.user?.id || null
+  });
+  if (!result.ok) return res.redirect(errBack(result.error));
 
-  let entityId = null;
-  const citationIds = [];
-
-  const runPromote = async () => {
-    entityId = await db.entitiesAsync.create({
-      entity_type: entityType,
-      canonical_name: canonicalName,
-      description: null,
-      properties: { promoted_from_phrase: phrase },
-      authority_id: null
-    });
-
-    for (const ann of annotations) {
-      await db.runAsync(`
-        UPDATE sentiment_annotations
-        SET target_kind = 'entity',
-            target_entity_id = ?
-        WHERE id = ?
-      `, [entityId, ann.id]);
-
-      const cid = await db.citationsAsync.create({
-        entity_id: entityId,
-        relationship_id: null,
-        date_expression_id: null,
-        transcript_id: ann.transcript_id,
-        document_id: ann.document_id,
-        passage_start: ann.span_start != null ? ann.span_start : null,
-        passage_end: ann.span_end != null ? ann.span_end : null,
-        passage_text: citationEvidenceFor(ann),
-        extraction_method: EXTRACTION_METHODS.MANUAL,
-        extraction_model: null,
-        confidence: 1.0,
-        approval_status: CITATION_APPROVAL_STATUSES.APPROVED,
-        approval_method: 'manual',
-        approved_by_user_id: req.user?.id || null
-      });
-      citationIds.push(cid);
-    }
-  };
-
-  try {
-    await db.withTransactionAsync(runPromote);
-  } catch (err) {
-    return res.redirect(errBack(err.message));
-  }
-
-  if (typeof db.saveDatabase === 'function') await db.saveDatabase();
   audit.log('admin.sentiment_phrase_promoted', {
     ...audit.reqContext(req),
     phrase,
-    entityId,
+    entityId: result.entityId,
     scope,
-    annotationsRetargeted: annotations.length,
-    citationIds
+    annotationsRetargeted: result.annotationsRetargeted,
+    citationIds: result.citationIds
   });
   res.redirect(listPath(context, { tab: 'active', saved: 1 }));
 }));
@@ -366,10 +262,6 @@ router.post('/promote-existing', express.urlencoded({ extended: false }), requir
   const errBack = (msg) => listPath(context, { tab: 'active', error: msg });
   const phrase = String(req.body.phrase || '').trim();
   const entityId = parseInt(req.body.entity_id, 10);
-  if (!phrase) return res.redirect(errBack('Phrase is required.'));
-  if (!Number.isInteger(entityId)) return res.redirect(errBack('Existing entity is required.'));
-  const entity = await db.entitiesAsync.getById(entityId);
-  if (!entity) return res.redirect(errBack('Entity not found.'));
 
   const scope = parsePromotionScope(req.body);
   scope.phraseNormalized = String(req.body.phrase_normalized || '').trim();
@@ -380,51 +272,22 @@ router.post('/promote-existing', express.urlencoded({ extended: false }), requir
   if (req.user.role !== 'admin' && Array.isArray(req.curatorAllowedCollectionIds)) {
     scope.scopeCollectionIds = req.curatorAllowedCollectionIds;
   }
-  const annotations = await getScopedPhraseAnnotations(phrase, scope);
-  if (!annotations.length) return res.redirect(errBack('No matching phrase annotations to re-target.'));
 
-  const citationIds = [];
-  await db.withTransactionAsync(async () => {
-    // Record the promoted phrase on the entity (not as citation evidence —
-    // see citationEvidenceFor). Mirrors the promoted_from_phrase property
-    // the create-new-entity path sets.
-    await db.entitiesAsync.update(entityId, {
-      properties: { ...(entity.properties || {}), promoted_from_phrase: phrase }
-    });
-    for (const ann of annotations) {
-      await db.runAsync(`
-        UPDATE sentiment_annotations
-        SET target_kind = 'entity',
-            target_entity_id = ?
-        WHERE id = ?
-      `, [entityId, ann.id]);
-      const cid = await db.citationsAsync.create({
-        entity_id: entityId,
-        relationship_id: null,
-        date_expression_id: null,
-        transcript_id: ann.transcript_id,
-        document_id: ann.document_id,
-        passage_start: ann.span_start != null ? ann.span_start : null,
-        passage_end: ann.span_end != null ? ann.span_end : null,
-        passage_text: citationEvidenceFor(ann),
-        extraction_method: EXTRACTION_METHODS.MANUAL,
-        extraction_model: null,
-        confidence: 1.0,
-        approval_status: CITATION_APPROVAL_STATUSES.APPROVED,
-        approval_method: 'manual',
-        approved_by_user_id: req.user?.id || null
-      });
-      citationIds.push(cid);
-    }
+  const result = await curationActions.promotePhraseExisting({
+    phrase,
+    entityId,
+    scope,
+    userId: req.user?.id || null
   });
+  if (!result.ok) return res.redirect(errBack(result.error));
 
   audit.log('admin.sentiment_phrase_promoted_existing', {
     ...audit.reqContext(req),
     phrase,
     entityId,
     scope,
-    annotationsRetargeted: annotations.length,
-    citationIds
+    annotationsRetargeted: result.annotationsRetargeted,
+    citationIds: result.citationIds
   });
   res.redirect(listPath(context, { tab: 'active', saved: 1 }));
 }));

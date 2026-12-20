@@ -93,7 +93,10 @@
           <div class="dashboard-tile">
             <p class="dashboard-tile-title">Vocabularies, backfill, clusters</p>
             <p class="dashboard-tile-value">Admin tools</p>
-            <a class="dashboard-tile-link" href="<%= urlPrefix %>/vocabularies/relationship-types">Open &rarr;</a>
+            <%# Admin-only tile (the group is inside `if (isAdmin)`): the tools
+                live under /admin, so the link goes there; a manage-prefixed
+                path has no handler and returned 404 (#125 FR8). %>
+            <a class="dashboard-tile-link" href="/admin/knowledge/vocabularies/relationship-types">Open &rarr;</a>
           </div>
         </div>
       </section>

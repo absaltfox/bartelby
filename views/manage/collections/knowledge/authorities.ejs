@@ -7,6 +7,12 @@
 
   Per docs/superpowers/specs/2026-06-26-collection-scoped-knowledge-workbench-design.md
   (List + queue pages, Authority list "N / M" annotation).
+
+  #125 FR7: the bulk merge/delete form posts to this collection's manage
+  routes, which require every selected authority to be wholly in the
+  collection. /js/admin-authorities.js drives the bulk toolbar (it holds no
+  URLs). Authority names are plain text for non-admins: no manager-visible
+  authority page exists (FR8, Q5).
 %>
 <%- include('../../../partials/header', { pageTitle, query: '' }) %>
 
@@ -18,8 +24,10 @@
     <header class="manage-knowledge-page-header">
       <a href="<%= urlPrefix %>" class="back-link">&larr; Knowledge dashboard</a>
       <h2><%= surfaceTitle %></h2>
-      <p class="subtitle">Authorities whose member entities are cited in this collection.</p>
+      <p class="subtitle">Authorities whose member entities are cited in this collection. You can merge or delete an authority only when all of its evidence is in this collection.</p>
     </header>
+
+    <%- include('../../../partials/flash-alerts', { flashes }) %>
 
     <div class="knowledge-toolbar">
       <form method="GET" action="<%= urlPrefix %>/authorities" class="admin-search-form">
@@ -36,6 +44,7 @@
 
     <%- include('../../../partials/knowledge/authorities-list', {
       authorities,
+      loadError,
       q,
       typeFilter,
       sort,
@@ -46,9 +55,12 @@
       csrfToken,
       currentUrl,
       authorityListPath,
-      urlPrefix
+      urlPrefix,
+      authorityHref: isAdmin ? '/admin/knowledge/authorities/' : null
     }) %>
   </section>
 </div>
+
+<script src="/js/admin-authorities.js"></script>
 
 <%- include('../../../partials/footer') %>

@@ -20,6 +20,10 @@ const router = express.Router({ mergeParams: true });
 
 const { requireCollectionRole, buildAccessOpts } = require('../middleware/auth');
 const { asyncHandler } = require('../utils/async-handler');
+const logger = require('../utils/logger');
+const { flashesFromQuery } = require('../utils/flash-from-query');
+const { buildReviewItem } = require('../utils/knowledge-review-items');
+const { decorateSuggestionsDisplay } = require('../utils/knowledge-curation-actions');
 const {
   collectionsAsync,
   citationsAsync,
@@ -29,7 +33,8 @@ const {
   authorityLinkSuggestionsAsync,
   sentimentAsync,
   sentimentPhraseSuppressionsAsync,
-  extractionJobsAsync
+  extractionJobsAsync,
+  collectionScopeAsync
 } = require('../database/db');
 
 const PAGE_SIZE = 50;
@@ -39,6 +44,11 @@ const KNOWN_MATCH_METHODS = ['exact_canonical', 'alias', 'fuzzy', 'embedding', '
 // All manager surfaces require manager-or-better on the collection.
 // The parent router (/manage) already requires admin-or-manager-on-any.
 router.use(requireCollectionRole('manager'));
+
+// Manager actions (#125): review, suggestions, phrase targets and authority
+// merge/delete, each checked item-in-collection. Mounted after the manager
+// gate so every action passes it first; see routes/manage-knowledge-actions.js.
+router.use(require('./manage-knowledge-actions'));
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -79,6 +89,39 @@ async function safeCount(label, fn) {
     console.warn(`[manage-knowledge] count helper "${label}" failed:`, err && err.message);
     return { error: err && err.message ? err.message : 'count failed' };
   }
+}
+
+// A list page's query failed (#126, FR3). Log it and return the flag the
+// shared list partials read to render "Couldn't load … Try again." instead
+// of the empty state, which would read as "nothing waiting". The dashboard
+// keeps its per-tile soft-fail above.
+function reportListLoadError(label, err, collectionId) {
+  void logger.error('manage-knowledge', `Manage knowledge ${label} list failed to load.`, {
+    collectionId,
+    error: err && err.message ? err.message : String(err)
+  });
+  return true;
+}
+
+// Feedback for the manage action redirects (#125;
+// docs/ui-template-standards.md "Feedback States"). Counts are parsed as
+// integers so a crafted query cannot inject text.
+function authorityFlashes(query) {
+  const flashes = [];
+  const merged = parseInt(query.bulkMerged, 10);
+  const deleted = parseInt(query.bulkDeleted, 10);
+  if (Number.isInteger(merged) && merged > 0) {
+    flashes.push({ type: 'success', message: `Merged ${merged} authorit${merged === 1 ? 'y' : 'ies'}.` });
+  }
+  if (Number.isInteger(deleted) && deleted > 0) {
+    flashes.push({ type: 'success', message: `Deleted ${deleted} authorit${deleted === 1 ? 'y' : 'ies'}.` });
+  }
+  return flashes.concat(flashesFromQuery(query, []));
+}
+
+function phraseTargetFlashes(query) {
+  const flashes = query.saved ? [{ type: 'success', message: 'Phrase target promoted.' }] : [];
+  return flashes.concat(flashesFromQuery(query, []));
 }
 
 // Format dashboard count payloads into a single visible number. The count
@@ -163,19 +206,23 @@ router.get('/review-extractions', asyncHandler(async (req, res) => {
   // the admin path; if not, we render an empty queue with a notice via the
   // partial empty state. Per spec "Data flow and query scoping" (Review
   // queue) the scope is c.document_id -> document_collections.
+  // Rows are decorated by the same builder as the admin queue (#126 FR2.1),
+  // with this surface's prefix so preview and "back" links stay on manage
+  // (FR8). A list failure is logged and shown as an error, not swallowed
+  // into the empty state (FR3).
+  const urlPrefix = urlPrefixFor(collectionId);
   let reviewItems = [];
   let totalCount = 0;
-  if (citationsAsync && typeof citationsAsync.list === 'function') {
-    try {
-      const rows = await citationsAsync.list(status, PAGE_SIZE, offset, {
-        ...buildAccessOpts(req),
-        reviewKind: reviewKind === 'all' ? null : reviewKind,
-        collectionId
-      });
-      reviewItems = rows || [];
-    } catch (err) {
-      reviewItems = [];
-    }
+  let loadError = false;
+  try {
+    const rows = await citationsAsync.list(status, PAGE_SIZE, offset, {
+      ...buildAccessOpts(req),
+      reviewKind: reviewKind === 'all' ? null : reviewKind,
+      collectionId
+    });
+    reviewItems = (rows || []).map((row) => buildReviewItem(row, status, page, reviewKind, { urlPrefix }));
+  } catch (err) {
+    loadError = reportListLoadError('review', err, collectionId);
   }
   // Total count for the active status. Both branches use a real SQL count
   // so pagination reflects the true set. The previous fallback of
@@ -191,6 +238,10 @@ router.get('/review-extractions', asyncHandler(async (req, res) => {
       ? Number(breakdown.total || 0)
       : Number(breakdown[reviewKind] || 0);
   } catch (err) {
+    void logger.warn('manage-knowledge', 'Manage knowledge review count failed.', {
+      collectionId,
+      error: err && err.message ? err.message : String(err)
+    });
     totalCount = reviewItems.length;
   }
 
@@ -201,12 +252,14 @@ router.get('/review-extractions', asyncHandler(async (req, res) => {
     pageTitle: `${collection.name} — Review Extractions`,
     surfaceTitle: 'Pending evidence review',
     reviewItems,
+    loadError,
     approvalStatus: status,
     reviewKind,
     reviewKindLabel: reviewKind === 'all' ? 'All evidence' : reviewKind,
     totalCount,
     totalPages,
-    currentPage: page
+    currentPage: page,
+    flashes: flashesFromQuery(req.query, ['confirmed', 'rejected', 'deleted'])
   });
 }));
 
@@ -226,28 +279,28 @@ router.get('/authorities/suggestions', asyncHandler(async (req, res) => {
     : (KNOWN_MATCH_METHODS.includes(matchMethodRaw) ? [matchMethodRaw] : []);
 
   let suggestions = [];
-  let decisionUnits = [];
+  const decisionUnits = [];
   const nextCursor = null;
-  let groupedTruncated = false;
-  let groupedTotalUnits = 0;
+  const groupedTruncated = false;
+  const groupedTotalUnits = 0;
+  let loadError = false;
 
   try {
-    if (typeof authorityLinkSuggestionsAsync.list === 'function') {
-      // Use the flat list path for both pending and non-pending statuses on
-      // the manage surface; listPendingGrouped does not (yet) accept a
-      // collectionId opt, so we'd have to post-filter its result, which is
-      // wasteful. The grouped disambiguation experience is admin-only for
-      // PR 3; the manage surface renders flat-list cards which the partial
-      // already supports via its non-pending branch shape.
-      suggestions = await authorityLinkSuggestionsAsync.list(status, SUGGESTIONS_PAGE_SIZE, {
-        matchMethodFilter,
-        collectionId
-      }) || [];
-      decisionUnits = [];
-    }
+    // Use the flat list path for both pending and non-pending statuses on
+    // the manage surface; listPendingGrouped does not (yet) accept a
+    // collectionId opt, so we'd have to post-filter its result, which is
+    // wasteful. The grouped disambiguation experience is admin-only for
+    // PR 3; the manage surface renders flat-list cards which the partial
+    // already supports via its non-pending branch shape. The rows are
+    // decorated like the admin queue so cards mark their context pending
+    // and the page script loads it from this collection's context.json
+    // (#125 FR5.1).
+    suggestions = decorateSuggestionsDisplay(await authorityLinkSuggestionsAsync.list(status, SUGGESTIONS_PAGE_SIZE, {
+      matchMethodFilter,
+      collectionId
+    }) || []);
   } catch (err) {
-    // eslint-disable-next-line no-console
-    console.warn('[manage-knowledge] authority suggestions load failed:', err && err.message);
+    loadError = reportListLoadError('authority suggestions', err, collectionId);
   }
 
   res.render('manage/collections/knowledge/authority-suggestions', {
@@ -255,6 +308,7 @@ router.get('/authorities/suggestions', asyncHandler(async (req, res) => {
     pageTitle: `${collection.name} — Authority Suggestions`,
     surfaceTitle: 'Pending authority suggestions',
     suggestions,
+    loadError,
     decisionUnits,
     status,
     matchMethodFilter,
@@ -286,6 +340,7 @@ router.get('/entities', asyncHandler(async (req, res) => {
 
   let entities = [];
   let totalCount = 0;
+  let loadError = false;
   try {
     // listForAdmin understands { collectionId, type, unresolved, q, limit,
     // offset }. Search is pushed into SQL (PR 7 fix) so pagination reflects
@@ -310,8 +365,7 @@ router.get('/entities', asyncHandler(async (req, res) => {
       ? await entitiesAsync.countMatchingForAdmin(opts)
       : entities.length;
   } catch (err) {
-    // eslint-disable-next-line no-console
-    console.warn('[manage-knowledge] entities load failed:', err && err.message);
+    loadError = reportListLoadError('entities', err, collectionId);
   }
 
   // Decorate with citation/alias counts to keep the table consistent with the
@@ -339,10 +393,34 @@ router.get('/entities', asyncHandler(async (req, res) => {
     }
   } catch (_) { /* leave citation counts at 0 */ }
 
+  // Build and Test loop-back 1 (#125 FR8, R-05): the public entity page
+  // (routes/entities.js) opens only when the viewer can see an approved
+  // citation, so an entity whose evidence in this collection is all pending
+  // would link to a 403. One batched, read-only query marks which listed
+  // entities have an approved citation in a document of this collection;
+  // the shared partial shows the others unlinked
+  // (docs/ui-template-standards.md, manage link bases). If the query fails,
+  // the entities stay unmarked and keep today's links, and the failure is
+  // logged rather than swallowed.
+  let publicEntityIds = null;
+  if (entityIds.length) {
+    try {
+      publicEntityIds = new Set(
+        await collectionScopeAsync.filterEntityIdsWithApprovedCitationInCollection(entityIds, collectionId)
+      );
+    } catch (err) {
+      void logger.warn('manage-knowledge', 'Manage knowledge entities approved-citation lookup failed.', {
+        collectionId,
+        error: err && err.message ? err.message : String(err)
+      });
+    }
+  }
+
   const enriched = entities.map((entity) => ({
     ...entity,
     alias_count: aliasCountByEntity.get(Number(entity.id)) || 0,
-    citation_count: citationCountByEntity.get(Number(entity.id)) || 0
+    citation_count: citationCountByEntity.get(Number(entity.id)) || 0,
+    ...(publicEntityIds ? { has_public_page: publicEntityIds.has(Number(entity.id)) } : {})
   }));
 
   const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_SIZE));
@@ -352,6 +430,7 @@ router.get('/entities', asyncHandler(async (req, res) => {
     pageTitle: `${collection.name} — Entities`,
     surfaceTitle: 'Entities in this collection',
     entities: enriched,
+    loadError,
     q,
     typeFilter,
     totalCount,
@@ -376,13 +455,11 @@ router.get('/authorities', asyncHandler(async (req, res) => {
   const page = Math.max(1, parseInt(req.query.page, 10) || 1);
 
   let rows = [];
+  let loadError = false;
   try {
-    rows = typeof authoritiesAsync.listTouchedByCollection === 'function'
-      ? await authoritiesAsync.listTouchedByCollection(collectionId)
-      : [];
+    rows = await authoritiesAsync.listTouchedByCollection(collectionId);
   } catch (err) {
-    // eslint-disable-next-line no-console
-    console.warn('[manage-knowledge] authorities load failed:', err && err.message);
+    loadError = reportListLoadError('authorities', err, collectionId);
   }
 
   // In-memory filtering + sort. The touched-by-collection helper returns
@@ -447,6 +524,8 @@ router.get('/authorities', asyncHandler(async (req, res) => {
     pageTitle: `${collection.name} — Authorities`,
     surfaceTitle: 'Authorities touched by this collection',
     authorities,
+    loadError,
+    flashes: authorityFlashes(req.query),
     q,
     typeFilter,
     sort,
@@ -477,6 +556,7 @@ router.get('/sentiment/phrase-targets', asyncHandler(async (req, res) => {
   let aggregated = [];
   let suppressed = [];
   let totalCount = 0;
+  let loadError = false;
   try {
     if (tab === 'active' && typeof sentimentAsync.aggregatePhraseTargets === 'function') {
       const filterOpts = {
@@ -497,24 +577,17 @@ router.get('/sentiment/phrase-targets', asyncHandler(async (req, res) => {
       totalCount = suppressed.length;
     }
   } catch (err) {
-    // eslint-disable-next-line no-console
-    console.warn('[manage-knowledge] phrase targets load failed:', err && err.message);
+    loadError = reportListLoadError('phrase targets', err, collectionId);
   }
 
   const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_SIZE));
 
-  // PR 3 v1 decision: phrase-target promote actions still POST against
-  // /admin/knowledge/sentiment/phrase-targets/{promote,promote-existing,suppressions}
-  // (admin-only gating). Wiring the manager-side POSTs is PR 4 work. The
-  // typeahead picker likewise points at the admin search endpoint, which
-  // currently requires admin role. This is documented in the plan as the
-  // simplest path; non-admin managers see the queue but get an admin-gated
-  // typeahead.
-  // The partial uses urlPrefix to drive the inline-form action URLs, so we
-  // pass '/admin/knowledge' here even though the surrounding page renders
-  // under /manage/collections/<id>/knowledge.
-  // Per docs/superpowers/plans/2026-06-26-collection-scoped-knowledge-workbench.md
-  // (Task 3.6, Phrase-targets decision).
+  // #125 FR6: promote and promote-existing POST to this collection's manage
+  // routes (routes/manage-knowledge-actions.js), narrowed to the
+  // collection, and the typeahead searches this collection's entities. So
+  // the partial gets the manage prefix, which also keeps pagination on this
+  // surface. Suppression is global by schema and stays admin-only; the
+  // manage partial hides its forms (canSuppress: false).
 
   res.render('manage/collections/knowledge/phrase-targets', {
     ...baseLocals({ req, collection, activeKnowledgePage: 'sentiment-phrase-targets' }),
@@ -529,7 +602,9 @@ router.get('/sentiment/phrase-targets', asyncHandler(async (req, res) => {
     page,
     totalCount,
     totalPages,
-    listUrlPrefix: '/admin/knowledge'
+    loadError,
+    flashes: phraseTargetFlashes(req.query),
+    listUrlPrefix: urlPrefixFor(collectionId)
   });
 }));
 
