@@ -14,6 +14,7 @@ describe('admin IIIF routes', () => {
     source = { id: 5, collection_id: 1, status: 'done', manifests_total: 3, manifests_imported: 3, error: null, last_synced_at: 't', api_key: 'secret' },
     defaultProvider = 'openai',
     resyncChanged = 1,
+    startCheckChanged = 1,
     enqueueResult = { mode: 'batch', documentCount: 3, pageCount: 3 }
   } = {}) {
     jest.resetModules();
@@ -28,7 +29,8 @@ describe('admin IIIF routes', () => {
         create: jest.fn(async () => 5),
         getById: jest.fn(async (id) => (Number(id) === source.id ? source : null)),
         getByCollectionId: jest.fn(async () => (source ? [source] : [])),
-        resync: jest.fn(async () => resyncChanged)
+        resync: jest.fn(async () => resyncChanged),
+        startCheck: jest.fn(async () => startCheckChanged)
       }
     };
     auditMock = { log: jest.fn(), reqContext: jest.fn(() => ({})) };
@@ -109,6 +111,86 @@ describe('admin IIIF routes', () => {
     const resp = await request(app).post('/admin/collections/1/iiif/transcribe');
     expect(resp.headers.location).toContain('error=');
     expect(enqueueMock).not.toHaveBeenCalled();
+  });
+
+  // UBC repository move (intent 261221-ubc-dams-migration): "Check repository"
+  // (FR5.1, FR5.5, FR5.6, NFR3) and the status fields the live panel reads
+  // (FR4.3, FR5.4).
+  describe('check repository', () => {
+    const UBC_SOURCE = {
+      id: 5, collection_id: 1, source_type: 'ubc_oc', status: 'done', check_status: null,
+      manifests_total: 3, manifests_imported: 3, api_key: 'secret'
+    };
+    const BUSY = '/admin/collections?error=A%20sync%20or%20check%20is%20already%20queued%20or%20running%20for%20this%20source#iiif-1';
+
+    test('queues a check, audits it without the api key, and returns to the panel', async () => {
+      const app = buildApp({ source: UBC_SOURCE });
+      const resp = await request(app).post('/admin/collections/1/iiif/5/check');
+      expect(resp.status).toBe(302);
+      expect(resp.headers.location).toBe('/admin/collections?saved=1#iiif-1');
+      expect(dbMock.iiifSourcesAsync.startCheck).toHaveBeenCalledWith(5);
+      expect(auditMock.log).toHaveBeenCalledWith('admin.iiif_source_checked', expect.objectContaining({
+        collectionId: 1, sourceId: 5
+      }));
+      const payload = auditMock.log.mock.calls[0][1];
+      expect(JSON.stringify(payload)).not.toContain('secret');
+    });
+
+    test('is refused while a sync is queued or running, and not audited', async () => {
+      const app = buildApp({ source: { ...UBC_SOURCE, status: 'running' }, startCheckChanged: 0 });
+      const resp = await request(app).post('/admin/collections/1/iiif/5/check');
+      expect(resp.headers.location).toBe(BUSY);
+      expect(auditMock.log).not.toHaveBeenCalled();
+    });
+
+    test('re-sync is refused with the same message while a check is running', async () => {
+      const app = buildApp({ source: { ...UBC_SOURCE, check_status: 'running' }, resyncChanged: 0 });
+      const resp = await request(app).post('/admin/collections/1/iiif/5/resync');
+      expect(resp.headers.location).toBe(BUSY);
+      expect(auditMock.log).not.toHaveBeenCalled();
+    });
+
+    test('a source from another collection is refused', async () => {
+      const app = buildApp({ source: { ...UBC_SOURCE, collection_id: 999 } });
+      const resp = await request(app).post('/admin/collections/1/iiif/5/check');
+      expect(resp.headers.location).toBe('/admin/collections?error=IIIF+source+not+found#iiif-1');
+      expect(dbMock.iiifSourcesAsync.startCheck).not.toHaveBeenCalled();
+    });
+
+    test('an unknown source is refused', async () => {
+      const app = buildApp({ source: UBC_SOURCE });
+      const resp = await request(app).post('/admin/collections/1/iiif/77/check');
+      expect(resp.headers.location).toBe('/admin/collections?error=IIIF+source+not+found#iiif-1');
+      expect(dbMock.iiifSourcesAsync.startCheck).not.toHaveBeenCalled();
+    });
+
+    test('the status JSON carries the skipped count and the check state, and no api_key', async () => {
+      const app = buildApp({
+        source: {
+          ...UBC_SOURCE,
+          items_skipped: 2,
+          check_status: 'done',
+          last_checked_at: '2026-12-22 10:00:00',
+          check_counts_json: '{"dspace":4,"contentdm":1,"moved_repaired":2,"unavailable":1,"not_checked":0,"needs_review":0}'
+        }
+      });
+      const resp = await request(app).get('/admin/collections/1/iiif/5/status');
+      expect(resp.status).toBe(200);
+      expect(resp.body).toMatchObject({
+        items_skipped: 2,
+        check_status: 'done',
+        last_checked_at: '2026-12-22 10:00:00',
+        check_counts: { dspace: 4, contentdm: 1, moved_repaired: 2, unavailable: 1, not_checked: 0, needs_review: 0 }
+      });
+      expect(resp.body).not.toHaveProperty('api_key');
+      expect(JSON.stringify(resp.body)).not.toContain('secret');
+    });
+
+    test('the status JSON has null check fields before any check', async () => {
+      const app = buildApp({ source: UBC_SOURCE });
+      const resp = await request(app).get('/admin/collections/1/iiif/5/status');
+      expect(resp.body).toMatchObject({ items_skipped: 0, check_status: null, last_checked_at: null, check_counts: null });
+    });
   });
 
   // #129 / FR7: every IIIF action, on success or on an error, lands on the

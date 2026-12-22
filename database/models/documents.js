@@ -799,6 +799,48 @@ const documentsAsync = {
     ]);
   },
 
+  // Repair one IIIF document whose item UBC moved between repositories
+  // (intent 261221-ubc-dams-migration; FR5.3, NFR1, R-04). One UPDATE, so the
+  // document is left wholly old or wholly new. It sets image_path and, through
+  // json_set, only the named metadata keys (additional_pages,
+  // iiif_manifest_url, iiif_image_service, iiif_repository,
+  // iiif_repository_checked_at); any other key a curator edits concurrently is
+  // kept. The WHERE clause is a compare-and-swap on the values the check read:
+  // `expected.image_path` and `expected.additional_pages_raw` (json_extract's
+  // own text, or null when the document has one page). If a curator changed
+  // either in between, no row changes and the caller counts the document
+  // "needs review". document_page_urls follows through its metadata trigger
+  // (database/db.js DOCUMENT_PAGE_URL_TRIGGERS). Returns true when one row
+  // changed.
+  async repairIiifRepository(id, expected, next) {
+    const keys = [];
+    const values = [];
+    if (Array.isArray(next.additional_pages)) {
+      keys.push(`'$.additional_pages', json(?)`);
+      values.push(JSON.stringify(next.additional_pages));
+    }
+    for (const key of ['iiif_manifest_url', 'iiif_image_service', 'iiif_repository', 'iiif_repository_checked_at']) {
+      keys.push(`'$.${key}', ?`);
+      values.push(next[key] == null ? null : String(next[key]));
+    }
+    const result = await runAsync(`
+      UPDATE documents
+      SET image_path = ?,
+          metadata = json_set(metadata, ${keys.join(', ')})
+      WHERE id = ?
+        AND json_valid(metadata)
+        AND image_path IS ?
+        AND json_extract(metadata, '$.additional_pages') IS ?
+    `, [
+      next.image_path,
+      ...values,
+      Number(id),
+      expected.image_path == null ? null : expected.image_path,
+      expected.additional_pages_raw == null ? null : expected.additional_pages_raw
+    ]);
+    return (result?.changes || 0) === 1;
+  },
+
   async create(doc) {
     const result = await runAsync(`
       INSERT INTO documents (title, date_created, description, image_path, metadata)

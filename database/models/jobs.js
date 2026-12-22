@@ -2730,17 +2730,28 @@ const iiifSourcesAsync = {
     return await this.getById(job.id);
   },
 
-  async updateProgress(id, { manifests_total, manifests_imported, cursor } = {}) {
+  // `items_skipped` counts items neither UBC repository served (FR4.2). An
+  // import (manifests_imported growing) resets transient_requeues, so the
+  // retry cap counts only requeues in a row with nothing imported between
+  // them (FR6.2). SET expressions read the row's old values, so the CASE
+  // compares against the count before this write.
+  async updateProgress(id, { manifests_total, manifests_imported, cursor, items_skipped } = {}) {
+    const imported = Number.isInteger(manifests_imported) ? manifests_imported : null;
     await runAsyncWithoutSave(`
       UPDATE iiif_sources
       SET manifests_total = COALESCE(?, manifests_total),
           manifests_imported = COALESCE(?, manifests_imported),
+          items_skipped = COALESCE(?, items_skipped),
+          transient_requeues = CASE WHEN ? IS NOT NULL AND ? > manifests_imported THEN 0 ELSE transient_requeues END,
           cursor = CASE WHEN ? = 1 THEN ? ELSE cursor END,
           last_heartbeat_at = CURRENT_TIMESTAMP
       WHERE id = ?
     `, [
       Number.isInteger(manifests_total) ? manifests_total : null,
-      Number.isInteger(manifests_imported) ? manifests_imported : null,
+      imported,
+      Number.isInteger(items_skipped) ? items_skipped : null,
+      imported,
+      imported,
       cursor !== undefined ? 1 : 0,
       cursor !== undefined ? (cursor === null ? null : String(cursor)) : null,
       id
@@ -2784,31 +2795,44 @@ const iiifSourcesAsync = {
   // Transient failure (5xx / timeout / 429) — return to the queue so the next
   // tick re-claims and resumes from `cursor`. Per the standing project rule
   // no automatic retry backoff is scheduled here; the sync simply resumes.
+  // Returns the number of requeues in a row with no import between them; the
+  // worker fails the source once it reaches IIIF_MAX_TRANSIENT_REQUEUES, so a
+  // persistent 503 can no longer loop on the 5-second tick (FR6.2).
   async requeueForRetry(id, error = null) {
     await runAsyncWithoutSave(`
       UPDATE iiif_sources
       SET status = 'queued',
           error = ?,
+          transient_requeues = transient_requeues + 1,
           last_heartbeat_at = NULL,
           machine_id = NULL
       WHERE id = ?
     `, [error || null, id]);
     await saveDatabase();
+    const row = await getAsync('SELECT transient_requeues FROM iiif_sources WHERE id = ?', [id]);
+    return Number(row?.transient_requeues) || 0;
   },
 
   // Admin-triggered resync of an existing source. Preserves the import ledger
-  // (idempotent re-crawl) but resets the crawl cursor so enumeration restarts.
+  // (idempotent re-crawl) but resets the crawl cursor so enumeration restarts,
+  // and the skip and retry counts so they describe this sync. Refused while a
+  // repository check is queued or running on the source, the mirror of
+  // startCheck's guard (FR5.6; docs/development-principles.md "Guards must be
+  // symmetric").
   async resync(id) {
     const result = await runAsyncWithoutSave(`
       UPDATE iiif_sources
       SET status = 'queued',
           error = NULL,
           cursor = NULL,
+          items_skipped = 0,
+          transient_requeues = 0,
           started_at = NULL,
           completed_at = NULL,
           last_heartbeat_at = NULL,
           machine_id = NULL
       WHERE id = ? AND status IN ('done', 'failed')
+        AND (check_status IS NULL OR check_status NOT IN ('queued', 'running'))
     `, [id]);
     await saveDatabase();
     return result?.changes || 0;
@@ -2837,6 +2861,157 @@ const iiifSourcesAsync = {
       console.log(`[db] Requeued ${count} stale IIIF source(s) with stale heartbeat`);
     }
     return count;
+  },
+
+  // ── Repository check job (intent 261221-ubc-dams-migration, FR5) ──────────
+  // A mode on the source row, as the sync is (R-02): check_status runs
+  // NULL → queued → running → done|failed. Started only by the admin POST
+  // (docs/development-principles.md "Corpus mutations require an explicit
+  // admin trigger"), claimed by tickIiifCheckJobs (utils/worker.js), worked by
+  // utils/worker-iiif-check.js.
+
+  // Queue a check. Refused (0 changes) while the sync is queued or running, or
+  // a check already is; resync refuses the mirror case (FR5.6;
+  // docs/development-principles.md "Guards must be symmetric"). Resets the
+  // resume cursor and the last run's counts and error.
+  async startCheck(id) {
+    const result = await runAsyncWithoutSave(`
+      UPDATE iiif_sources
+      SET check_status = 'queued',
+          check_cursor = NULL,
+          check_counts_json = NULL,
+          check_error = NULL,
+          check_started_at = NULL,
+          check_heartbeat_at = NULL
+      WHERE id = ? AND status IN ('done', 'failed')
+        AND (check_status IS NULL OR check_status IN ('done', 'failed'))
+    `, [id]);
+    await saveDatabase();
+    return result?.changes || 0;
+  },
+
+  // Claim one queued check under the shared exclusive lock, as claimNextQueued
+  // does for the sync.
+  async claimNextCheck() {
+    const job = await withExclusiveLock(async () => {
+      const j = await getAsync(`
+        SELECT id FROM iiif_sources
+        WHERE check_status = 'queued'
+        ORDER BY id ASC
+        LIMIT 1
+      `);
+      if (!j) return null;
+      const result = await runAsyncWithoutSave(`
+        UPDATE iiif_sources
+        SET check_status = 'running',
+            check_started_at = COALESCE(check_started_at, CURRENT_TIMESTAMP),
+            check_heartbeat_at = CURRENT_TIMESTAMP,
+            check_error = NULL
+        WHERE id = ? AND check_status = 'queued'
+      `, [j.id]);
+      if (!result || !result.changes) return null;
+      return j;
+    });
+    if (!job) return null;
+    await saveDatabase();
+    return await this.getById(job.id);
+  },
+
+  // Saved after each document: the last finished document_id (the resume
+  // point, R-03) and the running counts.
+  async updateCheckProgress(id, { cursor, counts } = {}) {
+    await runAsyncWithoutSave(`
+      UPDATE iiif_sources
+      SET check_cursor = COALESCE(?, check_cursor),
+          check_counts_json = COALESCE(?, check_counts_json),
+          check_heartbeat_at = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `, [
+      Number.isInteger(cursor) ? cursor : null,
+      counts ? JSON.stringify(counts) : null,
+      id
+    ]);
+    await saveDatabase();
+  },
+
+  async updateCheckHeartbeat(id) {
+    await runAsyncWithoutSave(
+      'UPDATE iiif_sources SET check_heartbeat_at = CURRENT_TIMESTAMP WHERE id = ?',
+      [id]
+    );
+    await saveDatabase();
+  },
+
+  async markCheckDone(id, counts) {
+    await runAsyncWithoutSave(`
+      UPDATE iiif_sources
+      SET check_status = 'done',
+          check_counts_json = COALESCE(?, check_counts_json),
+          check_cursor = NULL,
+          check_error = NULL,
+          check_heartbeat_at = NULL,
+          last_checked_at = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `, [counts ? JSON.stringify(counts) : null, id]);
+    await saveDatabase();
+  },
+
+  async markCheckFailed(id, error) {
+    await runAsyncWithoutSave(`
+      UPDATE iiif_sources
+      SET check_status = 'failed',
+          check_error = ?,
+          check_heartbeat_at = NULL
+      WHERE id = ?
+    `, [error || 'Unknown error', id]);
+    await saveDatabase();
+  },
+
+  // Heartbeat sweep for a check whose worker died without a restart of this
+  // process (R-03). Requeued with check_cursor kept, so the next claim resumes
+  // after the last finished document; each document's work is idempotent.
+  async requeueStaleChecks() {
+    const thresholdMs = parseInt(process.env.WORKER_HEARTBEAT_TIMEOUT_MS, 10) || 300000;
+    const thresholdSeconds = Math.floor(thresholdMs / 1000);
+    const result = await runAsync(`
+      UPDATE iiif_sources
+      SET check_status = 'queued',
+          check_heartbeat_at = NULL
+      WHERE check_status = 'running'
+        AND check_heartbeat_at IS NOT NULL
+        AND check_heartbeat_at < datetime('now', '-${thresholdSeconds} seconds')
+    `);
+    const count = result?.changes || 0;
+    if (count > 0) {
+      console.log(`[db] Requeued ${count} stale IIIF repository check(s) with stale heartbeat`);
+    }
+    return count;
+  },
+
+  // The check's work set: this source's ledger rows in document_id order,
+  // after the resume cursor, with the document they point at. LEFT JOIN so a
+  // ledger row whose document was deleted comes back with doc_id NULL and is
+  // skipped and logged by the check rather than silently dropped.
+  // `additional_pages_raw` is json_extract's own text for the stored array,
+  // handed back unchanged to repairIiifRepository's compare-and-swap.
+  async listImportedDocumentsAfter(sourceId, afterDocumentId, limit = 100) {
+    return await allAsync(`
+      SELECT m.manifest_id,
+             m.document_id,
+             d.id AS doc_id,
+             d.image_path,
+             d.metadata,
+             CASE WHEN json_valid(d.metadata)
+                  THEN json_extract(d.metadata, '$.additional_pages')
+                  ELSE NULL END AS additional_pages_raw
+      FROM iiif_imported_manifests m
+      LEFT JOIN documents d ON d.id = m.document_id
+      WHERE m.source_id = ?
+        AND m.document_id IS NOT NULL
+        AND m.document_id > ?
+      ORDER BY m.document_id ASC
+      LIMIT ?
+    `, [Number(sourceId), Number(afterDocumentId) || 0, Number(limit) || 100]);
   },
 
   async delete(id) {
@@ -2870,6 +3045,22 @@ const iiifSourcesAsync = {
       WHERE source_id = ? AND manifest_id = ?
       LIMIT 1
     `, [Number(sourceId), manifestId]);
+    return !!row;
+  },
+
+  // Item-key ledger check for UBC sources (FR3.1, R-05): "already imported"
+  // ignores the repository prefix, so an item recorded under `cdm.` is not
+  // imported again after UBC moves it to `dams.`. Both URL forms come from
+  // the adapter, and the lookup uses the UNIQUE(source_id, manifest_id) index.
+  // Existing ledger rows (all `cdm.` URLs) keep working without a migration.
+  async itemImported(sourceId, collection, itemId) {
+    const { manifestUrlsFor } = require('../../utils/iiif/sources/ubc-oc');
+    const [dspaceUrl, contentdmUrl] = manifestUrlsFor(collection, itemId);
+    const row = await getAsync(`
+      SELECT id FROM iiif_imported_manifests
+      WHERE source_id = ? AND manifest_id IN (?, ?)
+      LIMIT 1
+    `, [Number(sourceId), dspaceUrl, contentdmUrl]);
     return !!row;
   },
 

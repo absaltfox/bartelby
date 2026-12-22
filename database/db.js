@@ -925,6 +925,31 @@ MIGRATIONS.push(`
     ON document_page_urls (document_id);
 `);
 
+// v94 — UBC repository move: sync skip and retry counts, repository check job
+// (intent 261221-ubc-dams-migration). UBC moved collections from CONTENTdm
+// (`cdm.`) to DSpace (`dams.`); the sync now skips items neither repository
+// serves (FR4.2: items_skipped) and gives up after five transient requeues in
+// a row (FR6.2: transient_requeues). The admin "Check repository" job is a
+// mode on the source row, as the sync is, so it needs no table of its own
+// (R-02): check_status (NULL|queued|running|done|failed), its own error and
+// heartbeat so a check and a sync never hide or keep alive each other, a resume
+// cursor (last finished document_id, R-03) and the last run's counts as JSON
+// (FR5.4). Appended per docs/db-migrations.md; ADD COLUMN duplicates are
+// skipped by the runner, so the block is idempotent.
+MIGRATIONS.push(`
+  ALTER TABLE iiif_sources ADD COLUMN items_skipped INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE iiif_sources ADD COLUMN transient_requeues INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE iiif_sources ADD COLUMN check_status TEXT;
+  ALTER TABLE iiif_sources ADD COLUMN check_error TEXT;
+  ALTER TABLE iiif_sources ADD COLUMN check_cursor INTEGER;
+  ALTER TABLE iiif_sources ADD COLUMN check_heartbeat_at DATETIME;
+  ALTER TABLE iiif_sources ADD COLUMN check_started_at DATETIME;
+  ALTER TABLE iiif_sources ADD COLUMN last_checked_at DATETIME;
+  ALTER TABLE iiif_sources ADD COLUMN check_counts_json TEXT;
+  CREATE INDEX IF NOT EXISTS idx_iiif_sources_check_status
+    ON iiif_sources(check_status);
+`);
+
 // FTS5 sync triggers — run as whole statements outside the semicolon-splitting
 // migration runner. Each trigger contains internal semicolons inside BEGIN…END
 // that would be incorrectly split by the migration loop. These are idempotent
@@ -1547,6 +1572,28 @@ async function initializeSchema(options = {}) {
       WHERE status = 'running' AND machine_id IS NULL
     `);
     console.log(`[db] Requeued ${staleIiifCount} stale IIIF sync source(s)`);
+  }
+
+  // IIIF repository checks left 'running' by an unclean shutdown are also
+  // requeued, keeping check_cursor so the next claim resumes after the last
+  // finished document; each document's repair is idempotent and a
+  // compare-and-swap (intent 261221-ubc-dams-migration, R-03). The check runs
+  // in this process only, so every running check is this process's.
+  // Per docs/background-jobs.md § Graceful Shutdown and Stale Job Recovery.
+  const staleIiifChecks = await getAsync(`
+    SELECT COUNT(*) as count
+    FROM iiif_sources
+    WHERE check_status = 'running'
+  `);
+  const staleIiifCheckCount = staleIiifChecks?.count || 0;
+  if (staleIiifCheckCount > 0) {
+    await db.run(`
+      UPDATE iiif_sources
+      SET check_status = 'queued',
+          check_heartbeat_at = NULL
+      WHERE check_status = 'running'
+    `);
+    console.log(`[db] Requeued ${staleIiifCheckCount} stale IIIF repository check(s)`);
   }
 
   // Sentiment singleton jobs in 'running' lost their executor on restart;

@@ -51,6 +51,12 @@ router.get('/', asyncHandler(async (req, res) => {
       manifests_imported: s.manifests_imported,
       image_size: s.image_size,
       last_synced_at: s.last_synced_at,
+      // UBC repository move (intent 261221-ubc-dams-migration, FR4.3, FR5).
+      items_skipped: s.items_skipped || 0,
+      check_status: s.check_status || null,
+      check_error: s.check_error || null,
+      last_checked_at: s.last_checked_at || null,
+      check_counts: parseCheckCounts(s),
       has_api_key: !!s.api_key
     }))
   })));
@@ -232,6 +238,26 @@ router.post('/:id/iiif/connect', express.urlencoded({ extended: false }), asyncH
   }
 }));
 
+// A sync and a repository check never run on one source at once (FR5.6, intent
+// 261221-ubc-dams-migration); each refusal says so in the same words.
+const IIIF_BUSY_ERROR = 'A sync or check is already queued or running for this source';
+const IIIF_ACTIVE = ['queued', 'running'];
+
+function iiifBusyRedirect(res, collectionId) {
+  return res.redirect('/admin/collections?error=' + encodeURIComponent(IIIF_BUSY_ERROR) + '#iiif-' + collectionId);
+}
+
+// The last repository check's counts (FR5.4), or null when there is none.
+function parseCheckCounts(source) {
+  if (!source || !source.check_counts_json) return null;
+  try {
+    const counts = JSON.parse(source.check_counts_json);
+    return counts && typeof counts === 'object' ? counts : null;
+  } catch (_err) {
+    return null;
+  }
+}
+
 // Re-sync an existing source (re-queues; the ledger keeps the re-crawl idempotent).
 router.post('/:id/iiif/:sourceId/resync', asyncHandler(async (req, res) => {
   const collectionId = parseInt(req.params.id, 10);
@@ -243,11 +269,42 @@ router.post('/:id/iiif/:sourceId/resync', asyncHandler(async (req, res) => {
   const changed = await iiifSourcesAsync.resync(sourceId);
   if (changed) {
     audit.log('admin.iiif_source_resynced', { ...audit.reqContext(req), collectionId, sourceId });
+  } else if (IIIF_ACTIVE.includes(source.check_status)) {
+    // The model refused because a repository check is queued or running.
+    return iiifBusyRedirect(res, collectionId);
   }
   res.redirect('/admin/collections?saved=1#iiif-' + collectionId);
 }));
 
-// JSON progress poll (mirrors import-job progress polling).
+// Check repository (intent 261221-ubc-dams-migration, FR5). Queues a
+// background job that asks UBC which repository serves each imported
+// document's item and repairs the stored URLs of moved ones. It rewrites
+// stored corpus data, so it runs only from this explicit admin POST
+// (docs/development-principles.md "Corpus mutations require an explicit admin
+// trigger"), under the same admin router, collection-ownership check and
+// redirects as Re-sync, its sibling (NFR3; "Guards must be symmetric").
+router.post('/:id/iiif/:sourceId/check', asyncHandler(async (req, res) => {
+  const collectionId = parseInt(req.params.id, 10);
+  const sourceId = parseInt(req.params.sourceId, 10);
+  const source = await iiifSourcesAsync.getById(sourceId);
+  if (!source || source.collection_id !== collectionId) {
+    return res.redirect('/admin/collections?error=IIIF+source+not+found#iiif-' + collectionId);
+  }
+  if (source.source_type !== 'ubc_oc') {
+    return res.redirect('/admin/collections?error='
+      + encodeURIComponent('Check repository is only available for UBC Open Collections sources')
+      + '#iiif-' + collectionId);
+  }
+  const changed = await iiifSourcesAsync.startCheck(sourceId);
+  if (!changed) return iiifBusyRedirect(res, collectionId);
+  // api_key intentionally omitted from the audit log (secret).
+  audit.log('admin.iiif_source_checked', { ...audit.reqContext(req), collectionId, sourceId });
+  res.redirect('/admin/collections?saved=1#iiif-' + collectionId);
+}));
+
+// JSON progress poll (mirrors import-job progress polling). Carries the sync's
+// skipped count and the repository check's state for the live panel (FR4.3,
+// FR5.1, FR5.4); never the api_key.
 router.get('/:id/iiif/:sourceId/status', asyncHandler(async (req, res) => {
   const collectionId = parseInt(req.params.id, 10);
   const sourceId = parseInt(req.params.sourceId, 10);
@@ -260,8 +317,13 @@ router.get('/:id/iiif/:sourceId/status', asyncHandler(async (req, res) => {
     status: source.status,
     manifests_total: source.manifests_total,
     manifests_imported: source.manifests_imported,
+    items_skipped: source.items_skipped || 0,
     error: source.error,
-    last_synced_at: source.last_synced_at
+    last_synced_at: source.last_synced_at,
+    check_status: source.check_status || null,
+    check_error: source.check_error || null,
+    last_checked_at: source.last_checked_at || null,
+    check_counts: parseCheckCounts(source)
   });
 }));
 
