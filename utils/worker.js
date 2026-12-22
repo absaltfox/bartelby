@@ -13,6 +13,7 @@ const {
   pollRunningExtractionBatches
 } = require('./worker-extraction');
 const { runIiifSyncCycle } = require('./worker-iiif');
+const { runIiifCheckCycle } = require('./worker-iiif-check');
 const { runAuthorityResolutionWorkerCycle } = require('./worker-authority-resolution');
 const { runAuthoritySuggestionWorkerCycle } = require('./worker-authority-suggestion');
 // runScheduledAnalytics holds its own module-level concurrency lock;
@@ -32,6 +33,7 @@ let sentimentBatchPollBusy = false;
 let sentimentReconciliationBusy = false;
 let sentimentClusteringBusy = false;
 let iiifSyncBusy = false;
+let iiifCheckBusy = false;
 
 const IMPORT_TIMEOUT_MINUTES = 200; // must exceed the 180-min pdftoppm timeout on ephemeral machines
 
@@ -45,6 +47,7 @@ function startWorker() {
   setInterval(tickAuthoritySuggestionJobs, BATCH_POLL_MS);
   setInterval(tickTitleBackfillJobs, 5000);
   setInterval(tickIiifSyncJobs, 5000);
+  setInterval(tickIiifCheckJobs, 5000);
   setInterval(pollRunningBatches, BATCH_POLL_MS);
   setInterval(pollRunningGroupingBatches, BATCH_POLL_MS);
   setInterval(pollRunningExtractionBatchesTick, BATCH_POLL_MS);
@@ -62,6 +65,8 @@ function startWorker() {
       const { importJobsAsync, iiifSourcesAsync } = require('../database/db');
       await importJobsAsync.requeueStaleJobs();
       await iiifSourcesAsync.requeueStaleJobs();
+      // IIIF repository checks (intent 261221-ubc-dams-migration, R-03).
+      await iiifSourcesAsync.requeueStaleChecks();
     } catch (err) {
       // Non-fatal
     }
@@ -170,6 +175,21 @@ async function tickIiifSyncJobs() {
     console.error('[worker] IIIF sync cycle failed:', describeError(err));
   } finally {
     iiifSyncBusy = false;
+  }
+}
+
+// Admin-started IIIF "Check repository" jobs (intent 261221-ubc-dams-migration,
+// FR5). Its own busy flag, so a long check never blocks the sync tick or the
+// reverse (docs/background-jobs.md "Adding a New Worker Task").
+async function tickIiifCheckJobs() {
+  if (iiifCheckBusy) return;
+  iiifCheckBusy = true;
+  try {
+    await runIiifCheckCycle();
+  } catch (err) {
+    console.error('[worker] IIIF repository check cycle failed:', describeError(err));
+  } finally {
+    iiifCheckBusy = false;
   }
 }
 

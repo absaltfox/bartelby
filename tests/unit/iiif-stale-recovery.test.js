@@ -51,6 +51,37 @@ describe('IIIF sync stale-source recovery', () => {
     expect(row.status).toBe('running');
   });
 
+  // UBC repository move (intent 261221-ubc-dams-migration, R-03): a repository
+  // check left running by an unclean shutdown is requeued and keeps its resume
+  // cursor; the sync status beside it is untouched.
+  test('a running repository check is requeued with check_cursor kept', async () => {
+    await reset();
+    await db.runAsync(
+      `INSERT INTO iiif_sources (id, collection_id, source_type, status, check_status, check_cursor, check_heartbeat_at, check_counts_json)
+       VALUES (4, 1, 'ubc_oc', 'done', 'running', 57, CURRENT_TIMESTAMP, '{"dspace":3}')`
+    );
+    await db.initializeSchema({ runStaleJobRecovery: true });
+    const row = await db.getAsync(
+      `SELECT status, check_status, check_cursor, check_heartbeat_at, check_counts_json FROM iiif_sources WHERE id = 4`
+    );
+    expect(row.check_status).toBe('queued');
+    expect(row.check_cursor).toBe(57);
+    expect(row.check_heartbeat_at).toBeNull();
+    expect(row.check_counts_json).toBe('{"dspace":3}');
+    expect(row.status).toBe('done');
+  });
+
+  test('a done repository check is untouched by recovery', async () => {
+    await reset();
+    await db.runAsync(
+      `INSERT INTO iiif_sources (id, collection_id, source_type, status, check_status)
+       VALUES (5, 1, 'ubc_oc', 'done', 'done')`
+    );
+    await db.initializeSchema({ runStaleJobRecovery: true });
+    const row = await db.getAsync(`SELECT check_status FROM iiif_sources WHERE id = 5`);
+    expect(row.check_status).toBe('done');
+  });
+
   test('done sources are untouched by recovery', async () => {
     await reset();
     await db.runAsync(

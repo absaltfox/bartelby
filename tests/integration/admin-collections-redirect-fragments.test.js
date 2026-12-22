@@ -134,12 +134,18 @@ describe('admin-collections redirect fragments (issue #56)', () => {
     expect(page.text).toContain(`data-iiif-source-id="${source.id}" data-iiif-status="queued"`);
     expect(page.text).toContain('data-testid="iiif-source-status"');
     expect(page.text).toMatch(/class="inline-form is-hidden"\s+data-iiif-resync-form/);
+    // UBC repository move (intent 261221-ubc-dams-migration): Check repository
+    // is hidden while the sync is queued, as Re-sync is.
+    expect(page.text).toMatch(/class="inline-form is-hidden"\s+data-iiif-check-form/);
+    expect(page.text).toContain('data-iiif-status-skipped');
+    expect(page.text).toContain('data-testid="iiif-source-check-summary"');
     const config = page.text.match(/<script id="iiif-status-config" type="application\/json">([^<]*)<\/script>/);
     expect(config).not.toBeNull();
     expect(JSON.parse(config[1]).sources[source.id]).toEqual({
       collectionId,
       statusUrl: `/admin/collections/${collectionId}/iiif/${source.id}/status`,
-      resyncUrl: `/admin/collections/${collectionId}/iiif/${source.id}/resync`
+      resyncUrl: `/admin/collections/${collectionId}/iiif/${source.id}/resync`,
+      checkUrl: `/admin/collections/${collectionId}/iiif/${source.id}/check`
     });
     expect(page.text).not.toContain('fragment-secret-key');
   });

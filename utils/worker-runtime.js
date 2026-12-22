@@ -6,7 +6,13 @@ const MAX_RETRIES = 3;
 const COOLDOWN_MS = 2000;
 const BATCH_POLL_MS = 30000;
 
+// An error that says whether it is transient (utils/iiif/client.js sets
+// `err.transient` from the HTTP status) is believed; the substring check below
+// is the fallback for every other caller. The fallback matches digits anywhere
+// in the message, so a URL holding "503" could make a permanent failure look
+// retryable (R-01, intent 261221-ubc-dams-migration).
 function isTransientError(err) {
+  if (err && typeof err.transient === 'boolean') return err.transient;
   const msg = (err.message || String(err)).toLowerCase();
   return msg.includes('etimedout')
     || msg.includes('econnreset')
