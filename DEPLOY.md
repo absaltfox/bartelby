@@ -543,12 +543,45 @@ them from there. The web role serves them through its own
 
 - **One image origin.** `UBC_OC_IMAGE_BASE` (default
   `https://iiif.library.ubc.ca`) is the only origin the proxy fetches from, and
-  the importer builds page URLs on it. The proxy compares scheme, host and port
-  exactly, and only fetches the URL stored for the requested document page;
-  no request parameter names a URL. If you change the setting, pages stored on
-  the old origin are no longer shown until their source is re-synced: the
-  proxy refuses them with 404, the security policy blocks them, and pages show
-  the image fallback instead.
+  the importer builds both manifest and page URLs on it. The proxy compares
+  scheme, host and port exactly, and only fetches the URL stored for the
+  requested document page; no request parameter names a URL. If you change the
+  setting, pages stored on the old origin are no longer shown: the proxy
+  refuses them with 404, the security policy blocks them, and pages show the
+  image fallback instead. Re-sync does not fix this, because it never rewrites
+  documents it has already imported, and neither does Check repository, which
+  only repairs documents stored on the current origin.
+- **Two UBC repositories.** UBC serves each item from one of two
+  repositories, named by the prefix of its IIIF id: DSpace (`dams.`) and
+  CONTENTdm (`cdm.`). UBC is moving collections from CONTENTdm to DSpace; a
+  moved item answers `500` under `cdm.`. A sync asks DSpace first, then
+  CONTENTdm, for each item, and stores every URL of the document under the
+  repository that answered (`metadata.iiif_repository` records which). An item
+  neither repository serves is skipped and logged, and the panel shows "N
+  skipped (unavailable at UBC)"; a later Re-sync tries it again. If no item
+  answers at all, the sync fails with "No items answered under DSpace or
+  CONTENTdm" (and says UBC may be having an outage when it returned server
+  errors). Already-imported items are recognised under either prefix, so a
+  move never creates duplicates. A sync requeued five times in a row for
+  transient errors (network errors, timeouts, `408`, `429`, `502`, `503`,
+  `504`, `529`) with nothing imported in between is marked failed.
+- **After UBC moves a collection.** Documents imported before the move keep
+  their old `cdm.` URLs, which now fail in the reader and in transcription.
+  Open the collection's IIIF source panel on admin Collections and choose
+  **Check repository** on that source (only offered while neither a sync nor
+  a check is running). It runs as a background job on the worker, asks UBC
+  where each imported document's item lives now, and rewrites the image, page,
+  manifest and image-service URLs of every moved document in one write per
+  document. It never deletes or blanks a document. A document whose URLs a
+  curator has edited, whose page count no longer matches UBC's, or that
+  changed while the check ran is left alone and counted as "need review".
+  When it finishes, the panel shows the date and the counts (in DSpace, in
+  CONTENTdm, moved and repaired, need review, unavailable, not checked), and
+  the source log lists each moved and unavailable item (the first 50 of
+  each). Starting a check writes an `admin.iiif_source_checked` audit event.
+  The check costs at most two manifest requests per document, with
+  `IIIF_CRAWL_DELAY_MS` between documents, so a large collection takes a
+  while; it resumes where it stopped after a restart.
 - **Limits, per web process.** 15 seconds for the upstream to send headers,
   and 15 seconds for any stall mid-body; at most 25 MB per image
   (`IIIF_MAX_IMAGE_BYTES`, shared with transcription); at most 8 upstream

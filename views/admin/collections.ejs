@@ -168,25 +168,61 @@
                status, count, Re-sync and transcribe controls current while a
                source is queued or running, through the data-iiif-* hooks
                below (#129, FR8). Re-sync and transcribe are always rendered
-               and hidden until they apply, so the script can show them. -->
+               and hidden until they apply, so the script can show them. The
+               skipped note, the repository check line and Check repository
+               work the same way, and polling also runs while a check is
+               queued or running (intent 261221-ubc-dams-migration). -->
           <div id="iiif-<%= c.id %>" class="collection-edit-form is-hidden" data-testid="collection-iiif-panel">
             <% var iiifImported = (c.iiifSources || []).reduce(function (n, s) { return n + (s.manifests_imported || 0); }, 0); %>
             <% if (c.iiifSources && c.iiifSources.length) { %>
               <h4>Connected sources</h4>
               <ul class="iiif-source-list">
                 <% c.iiifSources.forEach(function (s) { %>
-                  <li class="iiif-source-item" data-iiif-source-id="<%= s.id %>" data-iiif-status="<%= s.status %>">
+                  <%
+                    // UBC repository move (intent 261221-ubc-dams-migration,
+                    // FR4.3, FR5). Re-sync and Check repository are offered
+                    // only while both the sync and the check are idle (FR5.6;
+                    // docs/ui-template-standards.md "Hide unavailable actions").
+                    var syncIdle = s.status === 'done' || s.status === 'failed';
+                    var checkActive = s.check_status === 'queued' || s.check_status === 'running';
+                    var checkCounts = s.check_counts;
+                    var checkDetail = '';
+                    if (s.check_status === 'failed') {
+                      checkDetail = 'Error: ' + (s.check_error || 'unknown error');
+                    } else if (s.check_status === 'done' && checkCounts) {
+                      checkDetail = 'Last checked ' + String(s.last_checked_at || '').slice(0, 10) + ': '
+                        + (checkCounts.dspace || 0) + ' in DSpace, '
+                        + (checkCounts.contentdm || 0) + ' in CONTENTdm, '
+                        + (checkCounts.moved_repaired || 0) + ' moved and repaired, '
+                        + (checkCounts.needs_review || 0) + ' need review, '
+                        + (checkCounts.unavailable || 0) + ' unavailable, '
+                        + (checkCounts.not_checked || 0) + ' not checked';
+                    }
+                  %>
+                  <li class="iiif-source-item" data-iiif-source-id="<%= s.id %>" data-iiif-status="<%= s.status %>" data-iiif-check-status="<%= s.check_status || '' %>">
                     <div class="iiif-source-head">
                       <strong><%= s.label || s.collection_identifier || ('Source #' + s.id) %></strong>
                       <span class="iiif-source-status iiif-source-status-<%= s.status %>" data-iiif-status-badge data-testid="iiif-source-status"><%= s.status %></span>
                       <span class="muted" data-iiif-status-count data-testid="iiif-source-count"><%= s.manifests_imported %> of <%= s.manifests_total %> imported</span>
+                      <span class="muted<%= s.items_skipped > 0 ? '' : ' is-hidden' %>" data-iiif-status-skipped data-testid="iiif-source-skipped"><%= s.items_skipped %> skipped (unavailable at UBC)</span>
                     </div>
                     <% if (s.error) { %><p class="field-hint iiif-source-error">Error: <%= s.error %></p><% } %>
-                    <form method="POST" action="/admin/collections/<%= c.id %>/iiif/<%= s.id %>/resync" class="inline-form<%= (s.status === 'done' || s.status === 'failed') ? '' : ' is-hidden' %>"
+                    <p class="field-hint<%= s.check_status ? '' : ' is-hidden' %>" data-iiif-check-summary data-testid="iiif-source-check-summary">
+                      Repository check:
+                      <span class="iiif-source-status iiif-source-status-<%= s.check_status || 'none' %>" data-iiif-check-badge><%= s.check_status || '' %></span>
+                      <span data-iiif-check-detail><%= checkDetail %></span>
+                    </p>
+                    <form method="POST" action="/admin/collections/<%= c.id %>/iiif/<%= s.id %>/resync" class="inline-form<%= (syncIdle && !checkActive) ? '' : ' is-hidden' %>"
                           data-iiif-resync-form
                           data-confirm-message="Re-sync &quot;<%= s.label || s.collection_identifier %>&quot;? Already-imported items are skipped (no duplicates).">
                       <input type="hidden" name="_csrf" value="<%= csrfToken %>">
                       <button type="submit" class="btn-secondary btn-sm" data-testid="iiif-source-resync">Re-sync</button>
+                    </form>
+                    <form method="POST" action="/admin/collections/<%= c.id %>/iiif/<%= s.id %>/check" class="inline-form<%= (syncIdle && !checkActive) ? '' : ' is-hidden' %>"
+                          data-iiif-check-form
+                          data-confirm-message="Check where UBC now serves each document imported from &quot;<%= s.label || s.collection_identifier %>&quot;? Documents UBC has moved between repositories get their image links repaired; nothing is deleted.">
+                      <input type="hidden" name="_csrf" value="<%= csrfToken %>">
+                      <button type="submit" class="btn-secondary btn-sm" data-testid="iiif-source-check">Check repository</button>
                     </form>
                   </li>
                 <% }); %>
@@ -427,7 +463,8 @@
       iiifStatusSources[s.id] = {
         collectionId: c.id,
         statusUrl: '/admin/collections/' + c.id + '/iiif/' + s.id + '/status',
-        resyncUrl: '/admin/collections/' + c.id + '/iiif/' + s.id + '/resync'
+        resyncUrl: '/admin/collections/' + c.id + '/iiif/' + s.id + '/resync',
+        checkUrl: '/admin/collections/' + c.id + '/iiif/' + s.id + '/check'
       };
     });
   });

@@ -36,11 +36,25 @@ shutdown) by marking them `failed` or re-queuing them as appropriate.
 | Title & summary backfill | `title_backfill_jobs` | `utils/worker-title-backfill.js` |
 | Sentiment extraction | `sentiment_extraction_jobs` | `utils/worker-sentiment.js` |
 | IIIF ingestion (remote-reference crawl) | `iiif_sources` | `utils/worker-iiif.js` |
+| IIIF repository check (repair moved UBC documents) | `iiif_sources.check_status` | `utils/worker-iiif-check.js` |
 | Collection analytics | `worker_leases` + module-level flag in `utils/analytics.js` | `utils/worker.js` scheduled interval |
 
 > **Note:** Analytics do not use a DB-backed job record for the outer sweep;
 > `collection_analytics` rows serve as the durable output. The BERTopic sub-step
 > is dispatched as either an ephemeral Fly Machine or a detached local process.
+
+> **Note:** the IIIF sync and the IIIF repository check share the
+> `iiif_sources` row: the sync's state is `status`, the check's is
+> `check_status`, each with its own error and heartbeat column. Both are
+> started only by admin POSTs on admin Collections (connect / Re-sync, and
+> Check repository), and each refuses to start while the other is queued or
+> running on that source. A sync that is requeued for a transient error five
+> times in a row with no item imported in between is marked `failed`
+> (`IIIF_MAX_TRANSIENT_REQUEUES` in `utils/worker-iiif.js`; an import resets
+> the count). An item neither UBC repository serves is skipped and counted
+> (`items_skipped`), not retried within the sync. The check tries each request
+> up to `MAX_RETRIES` (3) times and saves its position (`check_cursor`, the
+> last finished `document_id`) after every document.
 
 > **Note:** `sentiment_extraction_jobs` are auto-queued from
 > `utils/worker-extraction.js` via `autoQueueSentimentForTranscript` after a
@@ -70,6 +84,7 @@ is running with background work enabled. In practice that means
 | `tickTitleBackfillJobs` | 5 s | `titleBackfillBusy` boolean |
 | `tickSentimentExtractionJobs` | 5 s | `sentimentExtractionBusy` boolean |
 | `tickIiifSyncJobs` | 5 s | `iiifSyncBusy` boolean |
+| `tickIiifCheckJobs` | 5 s | `iiifCheckBusy` boolean |
 | `pollRunningBatches` (transcription) | `BATCH_POLL_MS` | `batchPollBusy` boolean |
 | `pollRunningGroupingBatches` | `BATCH_POLL_MS` | `groupingBatchPollBusy` boolean |
 | `pollRunningExtractionBatchesTick` | `BATCH_POLL_MS` | `extractionBatchPollBusy` boolean |
@@ -217,6 +232,12 @@ On the next startup, `initializeSchema()` identifies stale jobs:
   so resuming from `cursor` is safe and preferable to a manual admin retry. A
   future Fly-machine crawl (`machine_id` set) is instead recovered by the
   heartbeat sweeper (`iiifSourcesAsync.requeueStaleJobs`).
+- **`iiif_sources` (`check_status = 'running'`)** → **re-queued** with
+  `check_cursor` kept, so the next claim resumes after the last finished
+  document; each document's repair is a single compare-and-swap write, so
+  repeating one is safe. The 60-second sweeper also requeues a running check
+  whose `check_heartbeat_at` is older than `WORKER_HEARTBEAT_TIMEOUT_MS`
+  (`iiifSourcesAsync.requeueStaleChecks`).
 
 `initializeSchema(options)` accepts `{ runStaleJobRecovery: false }` to skip
 the recovery sweeps above and only run migrations + FTS5 setup. Ephemeral

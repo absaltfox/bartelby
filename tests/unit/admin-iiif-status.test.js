@@ -58,11 +58,22 @@ function isHidden(node) {
   return node.classList.contains('is-hidden');
 }
 
-function buildPage({ status = 'running', imported = 1, total = 3, panelOpen = false } = {}) {
+function buildPage({ status = 'running', imported = 1, total = 3, panelOpen = false, checkStatus = '' } = {}) {
   const badge = el({ 'data-iiif-status-badge': '', class: `iiif-source-status iiif-source-status-${status}` }, [], status);
   const count = el({ 'data-iiif-status-count': '' }, [], `${imported} of ${total} imported`);
+  const skipped = el({ 'data-iiif-status-skipped': '', class: 'muted is-hidden' }, [], '0 skipped (unavailable at UBC)');
+  const checkBadge = el({ 'data-iiif-check-badge': '', class: `iiif-source-status iiif-source-status-${checkStatus || 'none'}` }, [], checkStatus);
+  const checkDetail = el({ 'data-iiif-check-detail': '' }, [], '');
+  const checkSummary = el(
+    { 'data-iiif-check-summary': '', class: checkStatus ? 'field-hint' : 'field-hint is-hidden' },
+    [checkBadge, checkDetail]
+  );
   const resync = el({ 'data-iiif-resync-form': '', class: 'inline-form is-hidden' });
-  const source = el({ 'data-iiif-source-id': '5', 'data-iiif-status': status }, [badge, count, resync]);
+  const checkForm = el({ 'data-iiif-check-form': '', class: 'inline-form is-hidden' });
+  const source = el(
+    { 'data-iiif-source-id': '5', 'data-iiif-status': status, 'data-iiif-check-status': checkStatus },
+    [badge, count, skipped, checkSummary, resync, checkForm]
+  );
   const transcribe = el({ 'data-iiif-transcribe': '', class: 'inline-form is-hidden' });
   const paused = el({ 'data-iiif-status-paused': '', class: 'field-hint is-hidden' }, [], 'Status updates paused. Reload to refresh.');
   const panel = el({ id: 'iiif-7', class: panelOpen ? 'collection-edit-form' : 'collection-edit-form is-hidden' }, [source, transcribe, paused]);
@@ -72,12 +83,16 @@ function buildPage({ status = 'running', imported = 1, total = 3, panelOpen = fa
         5: {
           collectionId: 7,
           statusUrl: '/admin/collections/7/iiif/5/status',
-          resyncUrl: '/admin/collections/7/iiif/5/resync'
+          resyncUrl: '/admin/collections/7/iiif/5/resync',
+          checkUrl: '/admin/collections/7/iiif/5/check'
         }
       }
     })
   };
-  return { badge, count, resync, source, transcribe, paused, panel, config };
+  return {
+    badge, count, skipped, checkSummary, checkBadge, checkDetail, resync, checkForm,
+    source, transcribe, paused, panel, config
+  };
 }
 
 function boot(page) {
@@ -221,6 +236,81 @@ describe('admin-iiif-status.js', () => {
     expect(page.badge.textContent).toBe('running');
     await jest.advanceTimersByTimeAsync(20000);
     expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  // UBC repository move (intent 261221-ubc-dams-migration, FR4.3, FR5.1, FR5.4).
+  test('renders the skipped note and the last check summary from the status JSON', async () => {
+    const page = buildPage();
+    const { fetch, setPanel } = boot(page);
+    fetch.mockImplementation(() => okResponse({
+      id: 5, status: 'done', manifests_imported: 7, manifests_total: 9, items_skipped: 2,
+      check_status: 'done', last_checked_at: '2026-12-22 10:00:00',
+      check_counts: { dspace: 4, contentdm: 1, moved_repaired: 2, unavailable: 1, not_checked: 0, needs_review: 0 }
+    }));
+    setPanel(true);
+    await jest.advanceTimersByTimeAsync(5000);
+
+    expect(page.count.textContent).toBe('7 of 9 imported');
+    expect(isHidden(page.skipped)).toBe(false);
+    expect(page.skipped.textContent).toBe('2 skipped (unavailable at UBC)');
+    expect(isHidden(page.checkSummary)).toBe(false);
+    expect(page.checkBadge.textContent).toBe('done');
+    expect(page.checkBadge.className).toBe('iiif-source-status iiif-source-status-done');
+    expect(page.checkDetail.textContent).toBe(
+      'Last checked 2026-12-22: 4 in DSpace, 1 in CONTENTdm, 2 moved and repaired, 0 need review, 1 unavailable, 0 not checked'
+    );
+    // Both idle: Re-sync and Check repository are offered.
+    expect(isHidden(page.resync)).toBe(false);
+    expect(isHidden(page.checkForm)).toBe(false);
+    expect(page.checkForm.getAttribute('action')).toBe('/admin/collections/7/iiif/5/check');
+  });
+
+  test('keeps the skipped note hidden at 0', async () => {
+    const page = buildPage();
+    const { fetch, setPanel } = boot(page);
+    fetch.mockImplementation(() => okResponse({ id: 5, status: 'done', manifests_imported: 3, manifests_total: 3, items_skipped: 0 }));
+    setPanel(true);
+    await jest.advanceTimersByTimeAsync(5000);
+    expect(isHidden(page.skipped)).toBe(true);
+    expect(isHidden(page.checkSummary)).toBe(true);
+  });
+
+  test('keeps polling while a check is queued or running, with Re-sync and Check hidden, then stops', async () => {
+    const page = buildPage({ status: 'done', checkStatus: 'queued' });
+    const { fetch, setPanel } = boot(page);
+    fetch.mockImplementation(() => okResponse({ id: 5, status: 'done', manifests_imported: 3, manifests_total: 3, check_status: 'running' }));
+    setPanel(true);
+
+    await jest.advanceTimersByTimeAsync(10000);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(page.checkBadge.textContent).toBe('running');
+    expect(isHidden(page.checkSummary)).toBe(false);
+    expect(isHidden(page.resync)).toBe(true);
+    expect(isHidden(page.checkForm)).toBe(true);
+
+    fetch.mockImplementation(() => okResponse({
+      id: 5, status: 'done', manifests_imported: 3, manifests_total: 3, check_status: 'done',
+      last_checked_at: '2026-12-22 11:00:00', check_counts: { dspace: 3 }
+    }));
+    await jest.advanceTimersByTimeAsync(5000);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(isHidden(page.resync)).toBe(false);
+    expect(isHidden(page.checkForm)).toBe(false);
+    await jest.advanceTimersByTimeAsync(20000);
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  test('shows a failed check with its error', async () => {
+    const page = buildPage({ status: 'done', checkStatus: 'running' });
+    const { fetch, setPanel } = boot(page);
+    fetch.mockImplementation(() => okResponse({
+      id: 5, status: 'done', manifests_imported: 3, manifests_total: 3, check_status: 'failed', check_error: 'database is locked'
+    }));
+    setPanel(true);
+    await jest.advanceTimersByTimeAsync(5000);
+    expect(page.checkBadge.textContent).toBe('failed');
+    expect(page.checkDetail.textContent).toBe('Error: database is locked');
+    expect(isHidden(page.checkForm)).toBe(false);
   });
 
   test('a successful poll resets the failure count', async () => {

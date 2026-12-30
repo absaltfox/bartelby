@@ -802,15 +802,16 @@ Cancel button with the same `data-target`, closes it.
 - Hash links open a panel on load: `#access-<id>`, `#preview-<id>` and
   `#iiif-<id>` open that panel and scroll to it; `#collection-<id>` only
   scrolls to the row. Route redirects pick the fragment of the panel the
-  action came from; the IIIF connect, re-sync and transcribe actions return
-  to `#iiif-<id>`.
+  action came from; the IIIF connect, re-sync, check repository and
+  transcribe actions return to `#iiif-<id>`.
 - Each time a panel opens or closes, `confirm-actions.js` dispatches
   `collection-panel-change` on `document`, with
   `detail: { panelId, open }`. Page scripts that only work while a panel is
   open listen for it rather than watching classes:
-  `public/js/admin-iiif-status.js` polls IIIF import status only while an
-  `iiif-<id>` panel is open (through `PollScheduler`, § Polling), with its
-  poll URLs in the page's `#iiif-status-config` JSON block.
+  `public/js/admin-iiif-status.js` polls IIIF import and repository-check
+  status only while an `iiif-<id>` panel is open (through `PollScheduler`,
+  § Polling), with its poll URLs in the page's `#iiif-status-config` JSON
+  block.
 
 ### Image fallbacks
 

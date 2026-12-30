@@ -17,6 +17,12 @@
 // The poll URLs come from the page's #iiif-status-config JSON block, never
 // from this file (CSP: no inline script; docs/ui-template-standards.md
 // "Inline JSON for page scripts").
+//
+// UBC repository move (intent 261221-ubc-dams-migration, FR4.3, FR5.1, FR5.4):
+// it also shows the sync's "N skipped (unavailable at UBC)" note and the
+// repository check's status and counts, keeps polling while a check is queued
+// or running, and offers Re-sync and Check repository only while both the
+// sync and the check are idle (FR5.6).
 
 (function() {
   var configEl = document.getElementById('iiif-status-config');
@@ -47,8 +53,30 @@
     if (node) node.classList.toggle('is-hidden', !visible);
   }
 
+  // A source needs polling while its sync or its repository check is active.
+  function isActive(source) {
+    return ACTIVE_STATUSES[source.status] === true || ACTIVE_STATUSES[source.checkStatus] === true;
+  }
+
   function hasActiveSource(state) {
-    return state.sourceIds.some(function(id) { return ACTIVE_STATUSES[state.sources[id].status] === true; });
+    return state.sourceIds.some(function(id) { return isActive(state.sources[id]); });
+  }
+
+  function safeStatus(value) {
+    return /^[a-z_]+$/.test(String(value || '')) ? value : '';
+  }
+
+  function checkDetail(data) {
+    if (data.check_status === 'failed') return 'Error: ' + (data.check_error || 'unknown error');
+    var counts = data.check_counts;
+    if (data.check_status !== 'done' || !counts || typeof counts !== 'object') return '';
+    return 'Last checked ' + String(data.last_checked_at || '').slice(0, 10) + ': '
+      + (Number(counts.dspace) || 0) + ' in DSpace, '
+      + (Number(counts.contentdm) || 0) + ' in CONTENTdm, '
+      + (Number(counts.moved_repaired) || 0) + ' moved and repaired, '
+      + (Number(counts.needs_review) || 0) + ' need review, '
+      + (Number(counts.unavailable) || 0) + ' unavailable, '
+      + (Number(counts.not_checked) || 0) + ' not checked';
   }
 
   // Build one state per collection panel from the config and the markup.
@@ -72,7 +100,9 @@
     state.sources[sourceId] = {
       statusUrl: entry.statusUrl,
       resyncUrl: entry.resyncUrl || null,
+      checkUrl: entry.checkUrl || null,
       status: item.getAttribute('data-iiif-status') || '',
+      checkStatus: item.getAttribute('data-iiif-check-status') || '',
       imported: null,
       item: item
     };
@@ -95,9 +125,35 @@
     var count = source.item.querySelector('[data-iiif-status-count]');
     if (count) count.textContent = imported + ' of ' + total + ' imported';
 
+    var skipped = Number(data.items_skipped) || 0;
+    var skippedNote = source.item.querySelector('[data-iiif-status-skipped]');
+    if (skippedNote) {
+      skippedNote.textContent = skipped + ' skipped (unavailable at UBC)';
+      setVisible(skippedNote, skipped > 0);
+    }
+
+    var checkStatus = safeStatus(data.check_status);
+    source.checkStatus = checkStatus;
+    source.item.setAttribute('data-iiif-check-status', checkStatus);
+    var summary = source.item.querySelector('[data-iiif-check-summary]');
+    if (summary) {
+      var checkBadge = summary.querySelector('[data-iiif-check-badge]');
+      if (checkBadge) {
+        checkBadge.textContent = checkStatus;
+        checkBadge.className = 'iiif-source-status iiif-source-status-' + (checkStatus || 'none');
+      }
+      var detail = summary.querySelector('[data-iiif-check-detail]');
+      if (detail) detail.textContent = checkDetail(data);
+      setVisible(summary, !!checkStatus);
+    }
+
+    var idle = (status === 'done' || status === 'failed') && ACTIVE_STATUSES[checkStatus] !== true;
     var resync = source.item.querySelector('[data-iiif-resync-form]');
     if (resync && source.resyncUrl) resync.setAttribute('action', source.resyncUrl);
-    setVisible(resync, status === 'done' || status === 'failed');
+    setVisible(resync, idle);
+    var check = source.item.querySelector('[data-iiif-check-form]');
+    if (check && source.checkUrl) check.setAttribute('action', source.checkUrl);
+    setVisible(check, idle);
   }
 
   function renderTranscribe(state) {
@@ -130,7 +186,7 @@
   }
 
   function poll(state) {
-    var active = state.sourceIds.filter(function(id) { return ACTIVE_STATUSES[state.sources[id].status] === true; });
+    var active = state.sourceIds.filter(function(id) { return isActive(state.sources[id]); });
     return Promise.all(active.map(function(id) { return fetchStatus(state.sources[id]); })).then(function(results) {
       var failed = false;
       results.forEach(function(data, index) {

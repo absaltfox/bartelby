@@ -19,6 +19,32 @@ beforeAll(async () => {
   await db.runAsync(`INSERT INTO collections (id, name) VALUES (1, 'Test Coll')`);
 }, 60_000);
 
+// v94 — UBC repository move (intent 261221-ubc-dams-migration). The sync's
+// skip and retry counts and the repository check job's state live on
+// iiif_sources; this fails on a database that is missing the migration
+// (docs/db-migrations.md, team Testing Posture "Migrations").
+describe('v94 iiif_sources columns', () => {
+  it('adds the skip/retry counts and the check job columns', async () => {
+    const cols = (await db.allAsync('PRAGMA table_info(iiif_sources)')).map((c) => c.name);
+    expect(cols).toEqual(expect.arrayContaining([
+      'items_skipped', 'transient_requeues',
+      'check_status', 'check_error', 'check_cursor', 'check_heartbeat_at',
+      'check_started_at', 'last_checked_at', 'check_counts_json'
+    ]));
+    const idx = await db.allAsync(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_iiif_sources_check_status'`);
+    expect(idx).toHaveLength(1);
+  });
+
+  it('defaults the counts to 0 on a new source', async () => {
+    const id = await db.iiifSourcesAsync.create({ collection_id: 1, source_type: 'ubc_oc', collection_identifier: 'x' });
+    const row = await db.iiifSourcesAsync.getById(id);
+    expect(row.items_skipped).toBe(0);
+    expect(row.transient_requeues).toBe(0);
+    expect(row.check_status).toBeNull();
+    await db.iiifSourcesAsync.delete(id);
+  });
+});
+
 describe('iiifSourcesAsync model', () => {
   let sourceId;
 
@@ -126,6 +152,107 @@ describe('iiifSourcesAsync model', () => {
     expect(row.status).toBe('queued');
     expect(row.error).toBe('UBC search 503');
     expect(row.machine_id).toBeNull();
+  });
+
+  // UBC repository move (intent 261221-ubc-dams-migration).
+  it('itemImported matches the item key under either repository prefix (FR3.1)', async () => {
+    // The ledger above holds the cdm. form of royalfisk 1.0040134.
+    expect(await db.iiifSourcesAsync.itemImported(sourceId, 'royalfisk', '1.0040134')).toBe(true);
+    expect(await db.iiifSourcesAsync.itemImported(sourceId, 'royalfisk', '1.0040135')).toBe(false);
+    expect(await db.iiifSourcesAsync.itemImported(sourceId + 1000, 'royalfisk', '1.0040134')).toBe(false);
+
+    const { itemIdToManifestUrl } = require('../../utils/iiif/sources/ubc-oc');
+    await db.iiifSourcesAsync.recordImportedManifest(
+      sourceId, itemIdToManifestUrl('royalfisk', '1.0099999', 'dams'), 102
+    );
+    expect(await db.iiifSourcesAsync.itemImported(sourceId, 'royalfisk', '1.0099999')).toBe(true);
+  });
+
+  it('requeueForRetry counts requeues in a row and an import resets the count (FR6.2)', async () => {
+    let row = await db.iiifSourcesAsync.getById(sourceId);
+    const before = row.transient_requeues;
+    await db.iiifSourcesAsync.claimNextQueued();
+    expect(await db.iiifSourcesAsync.requeueForRetry(sourceId, 'e1')).toBe(before + 1);
+    await db.iiifSourcesAsync.claimNextQueued();
+    expect(await db.iiifSourcesAsync.requeueForRetry(sourceId, 'e2')).toBe(before + 2);
+
+    row = await db.iiifSourcesAsync.getById(sourceId);
+    // Progress without an import keeps the count.
+    await db.iiifSourcesAsync.updateProgress(sourceId, { manifests_total: 9, manifests_imported: row.manifests_imported });
+    expect((await db.iiifSourcesAsync.getById(sourceId)).transient_requeues).toBe(before + 2);
+    // An import resets it.
+    await db.iiifSourcesAsync.updateProgress(sourceId, { manifests_imported: row.manifests_imported + 1, items_skipped: 2 });
+    row = await db.iiifSourcesAsync.getById(sourceId);
+    expect(row.transient_requeues).toBe(0);
+    expect(row.items_skipped).toBe(2);
+  });
+
+  it('resync resets the skip and retry counts, and is refused while a check is queued or running (FR5.6)', async () => {
+    await db.runAsync(
+      `UPDATE iiif_sources SET status = 'done', items_skipped = 4, transient_requeues = 2, check_status = 'running' WHERE id = ?`,
+      [sourceId]
+    );
+    expect(await db.iiifSourcesAsync.resync(sourceId)).toBe(0);
+    await db.runAsync(`UPDATE iiif_sources SET check_status = 'queued' WHERE id = ?`, [sourceId]);
+    expect(await db.iiifSourcesAsync.resync(sourceId)).toBe(0);
+    expect((await db.iiifSourcesAsync.getById(sourceId)).status).toBe('done');
+
+    await db.runAsync(`UPDATE iiif_sources SET check_status = 'done' WHERE id = ?`, [sourceId]);
+    expect(await db.iiifSourcesAsync.resync(sourceId)).toBe(1);
+    const row = await db.iiifSourcesAsync.getById(sourceId);
+    expect(row.status).toBe('queued');
+    expect(row.items_skipped).toBe(0);
+    expect(row.transient_requeues).toBe(0);
+  });
+
+  it('startCheck is refused while the sync is queued or running, or a check already is (FR5.6)', async () => {
+    // After the resync above the sync is queued.
+    expect((await db.iiifSourcesAsync.getById(sourceId)).status).toBe('queued');
+    expect(await db.iiifSourcesAsync.startCheck(sourceId)).toBe(0);
+    await db.iiifSourcesAsync.claimNextQueued();
+    expect(await db.iiifSourcesAsync.startCheck(sourceId)).toBe(0); // running
+
+    await db.iiifSourcesAsync.markDone(sourceId);
+    await db.runAsync(
+      `UPDATE iiif_sources SET check_cursor = 9, check_counts_json = '{"dspace":1}', check_error = 'old' WHERE id = ?`,
+      [sourceId]
+    );
+    expect(await db.iiifSourcesAsync.startCheck(sourceId)).toBe(1);
+    let row = await db.iiifSourcesAsync.getById(sourceId);
+    expect(row.check_status).toBe('queued');
+    expect(row.check_cursor).toBeNull();
+    expect(row.check_counts_json).toBeNull();
+    expect(row.check_error).toBeNull();
+    expect(await db.iiifSourcesAsync.startCheck(sourceId)).toBe(0); // already queued
+
+    const claimed = await db.iiifSourcesAsync.claimNextCheck();
+    expect(claimed.id).toBe(sourceId);
+    expect(claimed.check_status).toBe('running');
+    expect(await db.iiifSourcesAsync.claimNextCheck()).toBeNull();
+    expect(await db.iiifSourcesAsync.startCheck(sourceId)).toBe(0); // running
+    expect(await db.iiifSourcesAsync.resync(sourceId)).toBe(0); // and the mirror
+
+    await db.iiifSourcesAsync.markCheckDone(sourceId, { dspace: 2 });
+    row = await db.iiifSourcesAsync.getById(sourceId);
+    expect(row.check_status).toBe('done');
+    expect(row.last_checked_at).toBeTruthy();
+    expect(JSON.parse(row.check_counts_json)).toEqual({ dspace: 2 });
+  });
+
+  it('requeueStaleChecks requeues a running check with an old heartbeat and keeps its cursor', async () => {
+    await db.runAsync(
+      `UPDATE iiif_sources SET check_status = 'running', check_cursor = 12,
+         check_heartbeat_at = datetime('now', '-1 hour') WHERE id = ?`,
+      [sourceId]
+    );
+    expect(await db.iiifSourcesAsync.requeueStaleChecks()).toBe(1);
+    const row = await db.iiifSourcesAsync.getById(sourceId);
+    expect(row.check_status).toBe('queued');
+    expect(row.check_cursor).toBe(12);
+    await db.iiifSourcesAsync.markCheckFailed(sourceId, 'stopped for test');
+    expect((await db.iiifSourcesAsync.getById(sourceId)).check_error).toBe('stopped for test');
+    // Leave the sync where the next test expects it: back in the queue.
+    expect(await db.iiifSourcesAsync.resync(sourceId)).toBe(1);
   });
 
   it('markFailed records the error and getCounts reflects it', async () => {

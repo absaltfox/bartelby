@@ -71,10 +71,35 @@ describe('ubc-oc: image origin follows UBC_OC_IMAGE_BASE', () => {
     expect(adapter.buildItemImageServiceBase('royalfisk', '1.0040134', 0)).toBe(
       'http://127.0.0.1:45678/image/cdm.royalfisk.1-0040134.0000'
     );
-    // The manifest (presentation) host is unchanged.
+  });
+
+  // UBC repository move, FR1.5: manifests come from the same configured origin
+  // as the images, so a stub can stand in for both and the B3 proxy's
+  // allow-list stays correct.
+  it('uses the configured image base for manifest URLs too, under either repository', () => {
+    const adapter = loadAdapter('http://127.0.0.1:45678/');
     expect(adapter.itemIdToManifestUrl('bcedu', '1.0362307')).toBe(
-      'https://iiif.library.ubc.ca/presentation/cdm.bcedu.1-0362307.0000/manifest'
+      'http://127.0.0.1:45678/presentation/cdm.bcedu.1-0362307.0000/manifest'
     );
+    expect(adapter.itemIdToManifestUrl('royalfisk', '1.0040134', 'dams')).toBe(
+      'http://127.0.0.1:45678/presentation/dams.royalfisk.1-0040134.0000/manifest'
+    );
+    expect(adapter.buildItemImageUrl('royalfisk', '1.0040134', 1, '2000,', 'dams')).toBe(
+      'http://127.0.0.1:45678/image/dams.royalfisk.1-0040134.0001/full/2000,/0/default.jpg'
+    );
+    expect(adapter.buildItemImageServiceBase('royalfisk', '1.0040134', 0, 'dams')).toBe(
+      'http://127.0.0.1:45678/image/dams.royalfisk.1-0040134.0000'
+    );
+  });
+
+  it('yields manifest URLs on the configured origin from enumerateManifestRefs', async () => {
+    const adapter = loadAdapter('http://127.0.0.1:45678');
+    const refs = [];
+    for await (const ref of adapter.enumerateManifestRefs(
+      { collection_identifier: 'royalfisk' },
+      { fetchPage: async () => ({ data: [{ _id: '1.0040134' }] }) }
+    )) { refs.push(ref); }
+    expect(refs[0].manifestUrl).toBe('http://127.0.0.1:45678/presentation/cdm.royalfisk.1-0040134.0000/manifest');
   });
 
   it('builds unchanged URLs when the setting is not set', () => {
@@ -160,14 +185,27 @@ describe('ubc-oc: enumerateManifestRefs (paginated, injectable fetch)', () => {
     expect(refs[2].offset).toBe(2); // resume cursor for the last item is its page offset
   });
 
-  it('resumes from a starting cursor offset', async () => {
+  // FR6.1 regression: the worker saves the page offset in iiif_sources.cursor
+  // (a TEXT column), so resume must read `cursor`. It used to read a
+  // `cursor_offset` field that no row has, and every claim restarted at 0.
+  it('resumes from the saved iiif_sources.cursor', async () => {
     const fetchPage = jest.fn(async (_s, offset) => (offset === 10 ? { data: [{ _id: '1.9' }] } : { data: [] }));
     const refs = [];
     for await (const ref of enumerateManifestRefs(
-      { collection_identifier: 'bcedu', page_size: 5, cursor_offset: 10 },
+      { collection_identifier: 'bcedu', page_size: 5, cursor: '10' },
       { fetchPage }
     )) { refs.push(ref); }
     expect(fetchPage).toHaveBeenCalledWith(expect.anything(), 10, 5);
+    expect(fetchPage).not.toHaveBeenCalledWith(expect.anything(), 0, 5);
     expect(refs.map((r) => r.itemId)).toEqual(['1.9']);
+    expect(refs[0].offset).toBe(10);
+  });
+
+  it('starts at offset 0 when no cursor is saved', async () => {
+    const fetchPage = jest.fn(async () => ({ data: [] }));
+    for await (const _ref of enumerateManifestRefs({ collection_identifier: 'bcedu', cursor: null }, { fetchPage })) {
+      // no items
+    }
+    expect(fetchPage).toHaveBeenCalledWith(expect.anything(), 0, 100);
   });
 });

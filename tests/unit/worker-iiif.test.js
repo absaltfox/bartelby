@@ -4,6 +4,10 @@ process.env.SESSION_SECRET = 'test-session-secret-for-jest-only-32ch';
 process.env.DISABLE_BACKGROUND_WORKER = '1';
 process.env.DATABASE_DRIVER = 'sqljs';
 process.env.STORAGE_DRIVER = 'local';
+// The UBC repository-move tests below build every URL on a stub origin
+// (FR1.5, NFR4) and run without the crawl delay.
+process.env.UBC_OC_IMAGE_BASE = 'https://iiif.test';
+process.env.IIIF_CRAWL_DELAY_MS = '0';
 
 // feat/iiif-ingestion Phase 1d — the IIIF sync worker turns an enumerated
 // source into one pure-reference document per manifest (canvases = pages), with
@@ -177,5 +181,202 @@ describe('runIiifSyncCycle', () => {
     const src = await db.iiifSourcesAsync.getById(sourceId);
     expect(src.status).toBe('failed');
     expect(src.error).toMatch(/Unknown IIIF source_type/);
+  });
+});
+
+// UBC repository move (intent 261221-ubc-dams-migration). These run the REAL
+// UBC adapter (utils/iiif/sources/ubc-oc.js) with its Research API page and
+// detail fetchers injected, and a status-aware IIIF stub in place of
+// fetchIiifJson, so no test contacts UBC (NFR4). The stub throws errors that
+// carry `status` and `transient`, as utils/iiif/client.js does (R-01).
+describe('runIiifSyncCycle: UBC repository move (regressions)', () => {
+  const BASE = 'https://iiif.test';
+  const TRANSIENT = [408, 429, 502, 503, 504, 529];
+
+  function statusError(status, url) {
+    const err = new Error(`IIIF_JSON_FETCH_FAILED: ${status} fetching ${url}`);
+    err.status = status;
+    err.transient = TRANSIENT.includes(status);
+    return err;
+  }
+
+  function manifestDoc(url, canvases) {
+    return {
+      '@context': 'http://iiif.io/api/presentation/2/context.json',
+      '@id': url,
+      label: 'A letter',
+      sequences: [{
+        canvases: Array.from({ length: canvases }, (_, i) => ({
+          '@id': `${url}/canvas/${i}`,
+          images: [{ resource: { service: { '@id': `${BASE}/broken.${i}.0000` } } }]
+        }))
+      }]
+    };
+  }
+
+  // items: { '<itemId>': { dams: <status>, cdm: <status>, canvases: n } }
+  function makeStub(items) {
+    const calls = [];
+    const fetchJson = jest.fn(async (url) => {
+      calls.push(url);
+      const m = /\/presentation\/(dams|cdm)\.([^.]+)\.(.+)\.0000\/manifest$/.exec(url);
+      if (!m) throw statusError(404, url);
+      const itemId = m[3].replace(/-/g, '.');
+      const spec = items[itemId];
+      const status = spec ? spec[m[1]] : 404;
+      if (status !== 200) throw statusError(status, url);
+      return manifestDoc(url, spec.canvases || 1);
+    });
+    return { fetchJson, calls };
+  }
+
+  function adapterDeps(itemIds) {
+    return {
+      fetchPage: jest.fn(async (_source, offset) => (
+        offset === 0 ? { data: itemIds.map((id) => ({ _id: id, Title: `Item ${id}` })) } : { data: [] }
+      )),
+      fetchDetail: jest.fn(async () => ({ data: {} }))
+    };
+  }
+
+  async function createSource() {
+    return await db.iiifSourcesAsync.create({
+      collection_id: 1,
+      source_type: 'ubc_oc',
+      collection_identifier: 'royalfisk',
+      image_size: '2000,'
+    });
+  }
+
+  async function docs() {
+    return (await db.allAsync('SELECT * FROM documents ORDER BY id ASC'))
+      .map((d) => ({ ...d, meta: JSON.parse(d.metadata) }));
+  }
+
+  beforeEach(async () => {
+    await db.runAsync('DELETE FROM transcripts');
+    await db.runAsync('DELETE FROM document_collections');
+    await db.runAsync('DELETE FROM documents');
+    await db.runAsync('DELETE FROM iiif_imported_manifests');
+    await db.runAsync('DELETE FROM iiif_sources');
+  });
+
+  it('cdm. 500 / dams. 200: imports from DSpace with dams. URLs in all four fields (FR1.1, FR1.4, FR2.1)', async () => {
+    const sourceId = await createSource();
+    const { fetchJson } = makeStub({ '1.0040134': { dams: 200, cdm: 500, canvases: 3 } });
+    await runIiifSyncCycle({ fetchJson, adapterDeps: adapterDeps(['1.0040134']) });
+
+    const src = await db.iiifSourcesAsync.getById(sourceId);
+    expect(src.status).toBe('done');
+    const [doc] = await docs();
+    expect(doc.image_path).toBe(`${BASE}/image/dams.royalfisk.1-0040134.0000/full/2000,/0/default.jpg`);
+    expect(doc.meta.additional_pages).toEqual([
+      `${BASE}/image/dams.royalfisk.1-0040134.0001/full/2000,/0/default.jpg`,
+      `${BASE}/image/dams.royalfisk.1-0040134.0002/full/2000,/0/default.jpg`
+    ]);
+    expect(doc.meta.iiif_manifest_url).toBe(`${BASE}/presentation/dams.royalfisk.1-0040134.0000/manifest`);
+    expect(doc.meta.iiif_image_service).toBe(`${BASE}/image/dams.royalfisk.1-0040134.0000`);
+    expect(doc.meta.iiif_repository).toBe('dams');
+    expect(doc.meta.iiif_repository_checked_at).toEqual(expect.any(String));
+    expect(doc.meta.iiif_item_id).toBe('1.0040134');
+
+    const ledger = await db.allAsync('SELECT manifest_id FROM iiif_imported_manifests WHERE source_id = ?', [sourceId]);
+    expect(ledger.map((r) => r.manifest_id)).toEqual([`${BASE}/presentation/dams.royalfisk.1-0040134.0000/manifest`]);
+  });
+
+  it('dams. 404 / cdm. 200: imports from CONTENTdm with cdm. URLs (FR1.1)', async () => {
+    await createSource();
+    const { fetchJson } = makeStub({ '1.0040134': { dams: 404, cdm: 200, canvases: 1 } });
+    await runIiifSyncCycle({ fetchJson, adapterDeps: adapterDeps(['1.0040134']) });
+
+    const [doc] = await docs();
+    expect(doc.image_path).toBe(`${BASE}/image/cdm.royalfisk.1-0040134.0000/full/2000,/0/default.jpg`);
+    expect(doc.meta.iiif_manifest_url).toBe(`${BASE}/presentation/cdm.royalfisk.1-0040134.0000/manifest`);
+    expect(doc.meta.iiif_image_service).toBe(`${BASE}/image/cdm.royalfisk.1-0040134.0000`);
+    expect(doc.meta.iiif_repository).toBe('cdm');
+    expect(doc.meta.additional_pages).toBeUndefined();
+  });
+
+  it('an item already in the ledger under cdm. is not imported again when dams. answers (FR3.1, FR3.2)', async () => {
+    const sourceId = await createSource();
+    await db.iiifSourcesAsync.recordImportedManifest(
+      sourceId, `${BASE}/presentation/cdm.royalfisk.1-0040134.0000/manifest`, 4242
+    );
+    const { fetchJson } = makeStub({ '1.0040134': { dams: 200, cdm: 500, canvases: 3 } });
+    await runIiifSyncCycle({ fetchJson, adapterDeps: adapterDeps(['1.0040134']) });
+
+    expect(await docs()).toHaveLength(0);
+    expect(fetchJson).not.toHaveBeenCalled(); // the ledger check comes before any request
+    const src = await db.iiifSourcesAsync.getById(sourceId);
+    expect(src.status).toBe('done');
+  });
+
+  it('one unavailable item among three is skipped; the others import and the sync ends done (FR4.1, FR4.2)', async () => {
+    const sourceId = await createSource();
+    const { fetchJson } = makeStub({
+      '1.0000001': { dams: 200, cdm: 500, canvases: 1 },
+      '1.0000002': { dams: 404, cdm: 500, canvases: 1 },
+      '1.0000003': { dams: 404, cdm: 200, canvases: 1 }
+    });
+    await runIiifSyncCycle({ fetchJson, adapterDeps: adapterDeps(['1.0000001', '1.0000002', '1.0000003']) });
+
+    const src = await db.iiifSourcesAsync.getById(sourceId);
+    expect(src.status).toBe('done');
+    expect(src.items_skipped).toBe(1);
+    expect(src.manifests_total).toBe(3);
+    expect((await docs()).map((d) => d.meta.iiif_item_id)).toEqual(['1.0000001', '1.0000003']);
+
+    const ledger = await db.allAsync('SELECT manifest_id FROM iiif_imported_manifests WHERE source_id = ?', [sourceId]);
+    expect(ledger).toHaveLength(2);
+    expect(ledger.some((r) => r.manifest_id.includes('1-0000002'))).toBe(false);
+    expect(src.log).toMatch(/royalfisk 1\.0000002/);
+    expect(src.log).toMatch(/1 item\(s\) skipped \(unavailable at UBC\)/);
+  });
+
+  it('every item unavailable with 404s: fails with "No items answered under DSpace or CONTENTdm" (FR4.2)', async () => {
+    const sourceId = await createSource();
+    const { fetchJson } = makeStub({
+      '1.0000001': { dams: 404, cdm: 404 },
+      '1.0000002': { dams: 404, cdm: 404 }
+    });
+    await runIiifSyncCycle({ fetchJson, adapterDeps: adapterDeps(['1.0000001', '1.0000002']) });
+
+    const src = await db.iiifSourcesAsync.getById(sourceId);
+    expect(src.status).toBe('failed');
+    expect(src.error).toBe('No items answered under DSpace or CONTENTdm');
+    expect(src.items_skipped).toBe(2);
+  });
+
+  it('every item unavailable with 500s: fails with the outage wording (R-06)', async () => {
+    const sourceId = await createSource();
+    const { fetchJson } = makeStub({
+      '1.0000001': { dams: 500, cdm: 500 },
+      '1.0000002': { dams: 404, cdm: 500 }
+    });
+    await runIiifSyncCycle({ fetchJson, adapterDeps: adapterDeps(['1.0000001', '1.0000002']) });
+
+    const src = await db.iiifSourcesAsync.getById(sourceId);
+    expect(src.status).toBe('failed');
+    expect(src.error).toBe(
+      'No items answered under DSpace or CONTENTdm; UBC returned server errors, so it may be having an outage. Re-sync later.'
+    );
+  });
+
+  it('five transient requeues in a row with no import fail the source, naming the last error (FR6.2)', async () => {
+    const sourceId = await createSource();
+    const { fetchJson } = makeStub({ '1.0000001': { dams: 503, cdm: 503 } });
+    const deps = { fetchJson, adapterDeps: adapterDeps(['1.0000001']) };
+
+    for (let run = 1; run <= 4; run++) {
+      await runIiifSyncCycle(deps);
+      const src = await db.iiifSourcesAsync.getById(sourceId);
+      expect(src.status).toBe('queued');
+      expect(src.transient_requeues).toBe(run);
+    }
+    await runIiifSyncCycle(deps);
+    const src = await db.iiifSourcesAsync.getById(sourceId);
+    expect(src.status).toBe('failed');
+    expect(src.error).toMatch(/5 transient retries/);
+    expect(src.error).toMatch(/IIIF_JSON_FETCH_FAILED: 503 fetching .*dams\.royalfisk\.1-0000001/);
   });
 });
