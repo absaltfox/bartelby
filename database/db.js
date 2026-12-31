@@ -950,6 +950,21 @@ MIGRATIONS.push(`
     ON iiif_sources(check_status);
 `);
 
+// v95 — authority suggestion job progress and heartbeat (intent 261230
+// authority-link-flapping, FR9.2, FR1.4). The job saves its running counts
+// (clusters planned and written, links, suggestions, conflicting clusters,
+// split components, entities left unlinked by a split, dropped suggest-only
+// pairs) as JSON with a heartbeat, so the Jobs page shows a long run moving
+// and a retried job can carry its predecessor's totals (FR9.3). No table is
+// added: the `superseded` suggestion status needs no schema change (status is
+// TEXT). Appended per docs/db-migrations.md; ADD COLUMN duplicates are
+// skipped by the runner, so the block is idempotent, and old machines ignore
+// the new nullable columns during a rolling deploy (NFR6).
+MIGRATIONS.push(`
+  ALTER TABLE authority_suggestion_jobs ADD COLUMN heartbeat_at DATETIME;
+  ALTER TABLE authority_suggestion_jobs ADD COLUMN progress_json TEXT;
+`);
+
 // FTS5 sync triggers — run as whole statements outside the semicolon-splitting
 // migration runner. Each trigger contains internal semicolons inside BEGIN…END
 // that would be incorrectly split by the migration loop. These are idempotent

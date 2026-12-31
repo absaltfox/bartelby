@@ -590,26 +590,11 @@ async function materializeExtractionResult({
       dropped_unknown_entity_mention_count: droppedUnknownEntityMentionCount
     });
 
-    // Post-extraction: queue a scoped authority suggestion job if the document
-    // belongs to a collection and no suggestion job is already pending/running.
-    // documentCollectionsAsync.getByDocumentId returns rows from `collections`
-    // (SELECT c.*), so the collection's primary key is `id`, not `collection_id`.
-    try {
-      const { authoritySuggestionJobsAsync, documentCollectionsAsync } = require('../database/db');
-      const memberships = await documentCollectionsAsync.getByDocumentId(doc.id);
-      for (const membership of memberships) {
-        const collectionId = membership.id;
-        const alreadyQueued = await authoritySuggestionJobsAsync.hasPendingOrRunningForCollection(
-          collectionId
-        );
-        if (!alreadyQueued) {
-          await authoritySuggestionJobsAsync.create({ collection_id: collectionId });
-        }
-      }
-    } catch (triggerErr) {
-      // Non-fatal — log but don't fail the extraction job
-      console.error('[worker-extraction] failed to queue authority suggestion job:', triggerErr.message);
-    }
+    // No authority suggestion job is queued here: those jobs write authority
+    // links, so they start only from an admin (intent 261230 FR5.1;
+    // docs/development-principles.md "Corpus mutations require an explicit
+    // admin trigger"; the backfill page lists collections with unlinked
+    // entities).
 
     // Post-extraction: queue a sentiment extraction job for this transcript if
     // any containing collection has sentiment_enabled = 1. Non-fatal.
@@ -863,32 +848,8 @@ async function pollRunningExtractionBatches() {
 
       await finalizeExtractionBatchJob(job, pollResult, logLine, EXTRACTION_BATCH_FINALIZATION_OWNER);
 
-      // Post-batch: queue authority suggestion jobs for every collection that
-      // contains a document from this batch, mirroring the single-job path in
-      // materializeExtractionResult.  Non-fatal — log but don't fail the job.
-      // See materializeExtractionResult for why we read `membership.id`.
-      try {
-        const { authoritySuggestionJobsAsync, documentCollectionsAsync } = require('../database/db');
-        const { parseBatchManifest } = require('./extraction-batches');
-        const manifest = parseBatchManifest(job);
-        const seenCollections = new Set();
-        for (const entry of manifest) {
-          const memberships = await documentCollectionsAsync.getByDocumentId(entry.documentId);
-          for (const membership of memberships) {
-            const collectionId = membership.id;
-            if (seenCollections.has(collectionId)) continue;
-            seenCollections.add(collectionId);
-            const alreadyQueued = await authoritySuggestionJobsAsync.hasPendingOrRunningForCollection(
-              collectionId
-            );
-            if (!alreadyQueued) {
-              await authoritySuggestionJobsAsync.create({ collection_id: collectionId });
-            }
-          }
-        }
-      } catch (triggerErr) {
-        console.error('[worker-extraction] failed to queue authority suggestion job after batch:', triggerErr.message);
-      }
+      // No authority suggestion job after a batch either: admin-only trigger,
+      // as on the single-job path above (intent 261230 FR5.1).
 
       // Post-batch: queue sentiment extraction jobs for each transcript in the
       // batch where any containing collection has sentiment_enabled = 1.

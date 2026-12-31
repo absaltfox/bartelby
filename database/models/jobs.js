@@ -107,6 +107,17 @@ function parseImportJobPayload(job) {
   }
 }
 
+// Authority suggestion job progress (v95 progress_json, intent 261230 FR9.2).
+function parseProgressJson(value) {
+  if (!value) return null;
+  try {
+    const parsed = typeof value === 'string' ? JSON.parse(value) : value;
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch (err) {
+    return null;
+  }
+}
+
 function decorateManageImportJob(job, collectionId) {
   const payload = parseImportJobPayload(job);
   const authorizedCollectionIds = Array.isArray(payload?.authorizedCollectionIds)
@@ -2278,21 +2289,112 @@ const authorityResolutionJobs = {
 };
 
 
+// ── Authority repair lease (intent 261230 review R-07) ──────────────────────
+// The repair (utils/authority-repair.js) merges and deletes authorities, and a
+// suggestion job links entities to the authority ids it read when it started,
+// so the two must not overlap in either direction. The repair refuses while a
+// job is queued or running (review R-01); while a repair apply runs it holds
+// this lease, and job creation and the worker claim below refuse it. The
+// value is the apply's ISO start time ('' when released). A lease older than
+// REPAIR_LEASE_TTL_MS counts as released, so a request that crashed without
+// its `finally` cannot block jobs for ever; a long apply renews it.
+// Written here with guarded statements rather than through settings.set:
+// take/release must be conditional to be race-safe, and the key is not one
+// the page shell reads, so the public-settings cache needs no invalidation.
+// FR10.1, NFR3; docs/development-principles.md "Guards must be symmetric";
+// docs/background-jobs.md "Authority suggestion failure visibility & retry".
+const REPAIR_LEASE_KEY = 'authority_repair_lease';
+const REPAIR_LEASE_TTL_MS = 15 * 60 * 1000;
+const REPAIR_IN_PROGRESS_CODE = 'AUTHORITY_REPAIR_IN_PROGRESS';
+
+// ISO strings from toISOString() have a fixed width, so `value > cutoff`
+// compares them as times; '' and NULL never compare greater.
+function repairLeaseCutoff() {
+  return new Date(Date.now() - REPAIR_LEASE_TTL_MS).toISOString();
+}
+
+const NO_LIVE_REPAIR_LEASE_SQL = `NOT EXISTS (
+  SELECT 1 FROM settings WHERE key = ? AND value > ?
+)`;
+
+function repairInProgressError() {
+  const err = new Error('An authority repair is being applied. Start the authority suggestion job after it finishes.');
+  err.code = REPAIR_IN_PROGRESS_CODE;
+  err.statusCode = 409;
+  return err;
+}
+
 const authoritySuggestionJobs = {
+  REPAIR_LEASE_KEY,
+  REPAIR_LEASE_TTL_MS,
+  REPAIR_IN_PROGRESS_CODE,
+
+  // One guarded INSERT, so a job cannot be queued between a lease check and
+  // the write (review R-07). Throws a 409 error with code
+  // AUTHORITY_REPAIR_IN_PROGRESS while a live repair lease exists; every
+  // creation path (both admin triggers and retry) goes through here.
   async create({ collection_id = null, fuzzy_threshold = 0.6, pending_threshold = 0.75, auto_approve_threshold = 0.92, requested_by_user_id = null } = {}) {
     const result = await runAsync(`
       INSERT INTO authority_suggestion_jobs
         (collection_id, fuzzy_threshold, pending_threshold, auto_approve_threshold, requested_by_user_id, status)
-      VALUES (?, ?, ?, ?, ?, 'queued')
+      SELECT ?, ?, ?, ?, ?, 'queued'
+      WHERE ${NO_LIVE_REPAIR_LEASE_SQL}
     `, [
       collection_id != null ? Number(collection_id) : null,
       fuzzy_threshold,
       pending_threshold,
       auto_approve_threshold,
-      requested_by_user_id != null ? Number(requested_by_user_id) : null
+      requested_by_user_id != null ? Number(requested_by_user_id) : null,
+      REPAIR_LEASE_KEY,
+      repairLeaseCutoff()
     ]);
+    if (!result || !result.changes) throw repairInProgressError();
     await saveDatabase();
     return result.lastInsertRowid;
+  },
+
+  // Takes the repair lease with one guarded write: succeeds only when no live
+  // lease exists. Returns the lease token (its ISO start time) or null.
+  async takeRepairLease() {
+    const startedAt = new Date().toISOString();
+    await runAsync("INSERT OR IGNORE INTO settings (key, value) VALUES (?, '')", [REPAIR_LEASE_KEY]);
+    const result = await runAsync(`
+      UPDATE settings SET value = ?
+      WHERE key = ?
+        AND (value IS NULL OR value = '' OR value <= ?)
+    `, [startedAt, REPAIR_LEASE_KEY, repairLeaseCutoff()]);
+    return result && result.changes ? startedAt : null;
+  },
+
+  // Moves a held lease's start time forward so a long apply keeps it.
+  // Returns the new token, or null when the lease is no longer this holder's.
+  async renewRepairLease(token) {
+    if (!token) return null;
+    const renewedAt = new Date().toISOString();
+    const result = await runAsync(
+      'UPDATE settings SET value = ? WHERE key = ? AND value = ?',
+      [renewedAt, REPAIR_LEASE_KEY, token]
+    );
+    return result && result.changes ? renewedAt : null;
+  },
+
+  // Releases only the holder's own lease, so a late release cannot clear a
+  // lease another apply took after this one went stale.
+  async releaseRepairLease(token) {
+    if (!token) return;
+    await runAsync(
+      "UPDATE settings SET value = '' WHERE key = ? AND value = ?",
+      [REPAIR_LEASE_KEY, token]
+    );
+  },
+
+  // The live lease's start time, or null.
+  async getLiveRepairLease() {
+    const row = await getAsync(
+      'SELECT value FROM settings WHERE key = ? AND value > ?',
+      [REPAIR_LEASE_KEY, repairLeaseCutoff()]
+    );
+    return row ? row.value : null;
   },
 
   async getById(id) {
@@ -2309,6 +2411,27 @@ const authoritySuggestionJobs = {
     return !!row;
   },
 
+  // Any scope. The authority repair refuses to merge or delete authorities
+  // while a suggestion job may still link to the ids it read at its start
+  // (intent 261230 review R-01, FR10.1, NFR3).
+  async hasAnyPendingOrRunning() {
+    return !!(await this.getAnyPendingOrRunning());
+  },
+
+  // The job that blocks the repair, running before queued, oldest first,
+  // with its heartbeat, so the repair's notice can name it and say whether it
+  // is still progressing (review R-08, FR9.2).
+  async getAnyPendingOrRunning() {
+    const row = await getAsync(`
+      SELECT id, status, collection_id, started_at, heartbeat_at
+      FROM authority_suggestion_jobs
+      WHERE status IN ('queued', 'running')
+      ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, created_at ASC, id ASC
+      LIMIT 1
+    `);
+    return row || null;
+  },
+
   async claimNextQueued() {
     return await withExclusiveLock(async () => {
       const job = await getAsync(`
@@ -2318,6 +2441,9 @@ const authoritySuggestionJobs = {
         LIMIT 1
       `);
       if (!job) return null;
+      // Review R-07: a job claimed while a repair apply holds its lease could
+      // read authorities the repair is about to merge or delete, so the claim
+      // leaves it queued until the lease is released or goes stale.
       const result = await runAsyncWithoutSave(`
         UPDATE authority_suggestion_jobs
         SET status = 'running',
@@ -2326,7 +2452,8 @@ const authoritySuggestionJobs = {
             error = NULL,
             attempts = attempts + 1
         WHERE id = ? AND status = 'queued'
-      `, [job.id]);
+          AND ${NO_LIVE_REPAIR_LEASE_SQL}
+      `, [job.id, REPAIR_LEASE_KEY, repairLeaseCutoff()]);
       if (!result || !result.changes) return null;
       return await this.getById(job.id);
     });
@@ -2336,35 +2463,60 @@ const authoritySuggestionJobs = {
     await appendJobLogEntry('authority_suggestion', id, text);
   },
 
-  async markDone(id, { entityCount, candidateCount, suggestionCount, autoApprovedCount } = {}) {
-    await runAsyncWithoutSave(`
+  // markDone and markFailed apply only to a job that is still running, like
+  // the transcription and extraction twins: an admin's forceFail must not be
+  // overwritten by the worker finishing later (intent 261230 FR9.4).
+  async markDone(id, { entityCount, candidateCount, suggestionCount, autoApprovedCount, progress } = {}) {
+    const result = await runAsyncWithoutSave(`
       UPDATE authority_suggestion_jobs
       SET status = 'done',
           entity_count = COALESCE(?, entity_count),
           candidate_count = COALESCE(?, candidate_count),
           suggestion_count = COALESCE(?, suggestion_count),
           auto_approved_count = COALESCE(?, auto_approved_count),
+          progress_json = COALESCE(?, progress_json),
+          heartbeat_at = CURRENT_TIMESTAMP,
           completed_at = CURRENT_TIMESTAMP
       WHERE id = ?
+        AND status = 'running'
     `, [
       Number.isInteger(entityCount) ? entityCount : null,
       Number.isInteger(candidateCount) ? candidateCount : null,
       Number.isInteger(suggestionCount) ? suggestionCount : null,
       Number.isInteger(autoApprovedCount) ? autoApprovedCount : null,
+      progress ? JSON.stringify(progress) : null,
       id
     ]);
     await saveDatabase();
+    return result;
   },
 
   async markFailed(id, error) {
-    await runAsyncWithoutSave(`
+    const result = await runAsyncWithoutSave(`
       UPDATE authority_suggestion_jobs
       SET status = 'failed',
           error = ?,
           completed_at = CURRENT_TIMESTAMP
       WHERE id = ?
+        AND status = 'running'
     `, [error || 'Unknown error', id]);
     await saveDatabase();
+    return result;
+  },
+
+  // Saves the running counts and a heartbeat while the job runs, so the Jobs
+  // page shows a long run moving (intent 261230 FR9.2). A job that is no
+  // longer running (force-failed) is left alone.
+  async updateProgress(id, progress = {}) {
+    const result = await runAsyncWithoutSave(`
+      UPDATE authority_suggestion_jobs
+      SET progress_json = ?,
+          heartbeat_at = CURRENT_TIMESTAMP
+      WHERE id = ?
+        AND status = 'running'
+    `, [JSON.stringify(progress || {}), id]);
+    await saveDatabase();
+    return result;
   },
 
   async getCounts() {
@@ -2408,6 +2560,8 @@ const authoritySuggestionJobs = {
         j.candidate_count,
         j.suggestion_count,
         j.auto_approved_count,
+        j.progress_json,
+        j.heartbeat_at,
         c.name AS collection_name,
         MIN(als.confidence) AS confidence_min,
         MAX(als.confidence) AS confidence_max,
@@ -2424,6 +2578,9 @@ const authoritySuggestionJobs = {
     `, params);
     return rows.map((row) => ({
       ...row,
+      // Parsed for the Jobs page (intent 261230 FR9.2); a malformed value
+      // shows as no progress rather than breaking the page.
+      progress: parseProgressJson(row.progress_json),
       job_type: 'authority_suggestion',
       subject_label: row.collection_id == null ? 'Full corpus' : (row.collection_name || `Collection #${row.collection_id}`)
     }));
@@ -2481,6 +2638,16 @@ const authoritySuggestionJobs = {
       auto_approve_threshold: failed.auto_approve_threshold,
       requested_by_user_id: failed.requested_by_user_id
     });
+    // The retry recomputes its clusters from current data and only fills
+    // NULL links, so it continues rather than redoes; it starts from the
+    // failed job's totals so its counts cover the whole operation
+    // (intent 261230 FR9.3).
+    if (failed.progress_json) {
+      await runAsync(
+        'UPDATE authority_suggestion_jobs SET progress_json = ? WHERE id = ?',
+        [failed.progress_json, newJobId]
+      );
+    }
     return { status: 'queued', newJobId };
   }
 };

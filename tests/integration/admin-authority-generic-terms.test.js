@@ -98,6 +98,9 @@ describe('authority generic terms data workflow', () => {
   it('learns a suggested term after repeated rejected exact-name suggestions', async () => {
     await db.settingsAsync.set('authority_generic_learning_min_rejections', '3');
     await db.settingsAsync.set('authority_generic_learning_min_seen', '3');
+    // Learning counts only curator decisions, so the rejections carry the
+    // reviewing admin (intent 261230 FR8.1).
+    const reviewer = await db.getAsync("SELECT id FROM users WHERE username = 'testadmin'");
 
     for (let i = 0; i < 3; i++) {
       const authorityId = await db.authoritiesAsync.create({
@@ -119,7 +122,7 @@ describe('authority generic terms data workflow', () => {
         match_method: 'embedding',
         status: 'pending'
       });
-      await db.authorityLinkSuggestionsAsync.reject(suggestionId, null);
+      await db.authorityLinkSuggestionsAsync.reject(suggestionId, reviewer.id);
     }
 
     const suggested = await db.authorityGenericTermsAsync.list('suggested', { limit: 100 });

@@ -316,7 +316,16 @@ const entities = {
   },
 
   async assignAuthority(entityId, authorityId) {
-    const normalizedAuthorityId = Number.isInteger(Number(authorityId)) ? Number(authorityId) : null;
+    // Number(null) is 0, which used to store authority_id = 0 on unlink (or
+    // fail the foreign key); a missing or non-positive id clears the link
+    // (intent 261230 FR7.1).
+    const numericAuthorityId = Number(authorityId);
+    const normalizedAuthorityId = authorityId != null
+      && authorityId !== ''
+      && Number.isInteger(numericAuthorityId)
+      && numericAuthorityId > 0
+      ? numericAuthorityId
+      : null;
     await runAsync(`
       UPDATE entities
       SET authority_id = ?
@@ -325,16 +334,67 @@ const entities = {
       normalizedAuthorityId,
       entityId
     ]);
-    if (normalizedAuthorityId) {
+    // A curator assign, reassign or unlink closes the entity's open
+    // suggestions as `superseded`: nobody rejected them, so they must not
+    // read as rejections (FR6.3) or feed generic-term learning (FR8.1).
+    await runAsync(`
+      UPDATE authority_link_suggestions
+      SET status = 'superseded',
+          reviewed_at = COALESCE(reviewed_at, CURRENT_TIMESTAMP)
+      WHERE entity_id = ?
+        AND status = 'pending'
+    `, [entityId]);
+    return await this.getById(entityId);
+  },
+
+  /**
+   * The authority suggestion job's only link write (intent 261230 FR2.1,
+   * FR6.1, FR6.2). Links the entity only while its authority_id is NULL, so
+   * an established link (a curator's or an earlier run's) is never moved,
+   * and records the change in entity_changes. The entity's pending
+   * suggestion for this authority becomes `approved` with no reviewer and its
+   * other pending suggestions `superseded`. One transaction, so a retried
+   * write never leaves half a link. Returns true when it linked.
+   * `inTransaction: true` runs it in the caller's transaction instead of
+   * opening its own: the job writes a whole cluster in one transaction
+   * (intent 261230 review R-06).
+   */
+  async linkAuthorityIfUnset(entityId, authorityId, { jobId = null, matchMethod = null, inTransaction = false } = {}) {
+    const write = async () => {
+      const result = await runAsync(`
+        UPDATE entities
+        SET authority_id = ?
+        WHERE id = ?
+          AND authority_id IS NULL
+      `, [authorityId, entityId]);
+      if (!result || !result.changes) return false;
+      const note = `authority suggestion job #${jobId != null ? jobId : '?'} (${matchMethod || 'cluster'})`;
+      await runAsync(`
+        INSERT INTO entity_changes (entity_id, field, old_value, new_value, changed_by_user_id, change_note)
+        VALUES (?, 'authority_id', NULL, ?, NULL, ?)
+      `, [entityId, String(authorityId), note]);
       await runAsync(`
         UPDATE authority_link_suggestions
-        SET status = 'rejected',
+        SET status = 'approved',
+            reviewed_at = COALESCE(reviewed_at, CURRENT_TIMESTAMP),
+            reviewed_by_user_id = NULL
+        WHERE entity_id = ?
+          AND suggested_authority_id = ?
+          AND status = 'pending'
+      `, [entityId, authorityId]);
+      await runAsync(`
+        UPDATE authority_link_suggestions
+        SET status = 'superseded',
             reviewed_at = COALESCE(reviewed_at, CURRENT_TIMESTAMP)
         WHERE entity_id = ?
+          AND suggested_authority_id != ?
           AND status = 'pending'
-      `, [entityId]);
-    }
-    return await this.getById(entityId);
+      `, [entityId, authorityId]);
+      return true;
+    };
+    if (inTransaction) return await write();
+    const { withTransactionAsync } = require('../db');
+    return await withTransactionAsync(write);
   },
 
   async delete(id) {
@@ -624,6 +684,24 @@ const authorities = {
       authority_type: row.authority_type,
       count: Number(row.count || 0)
     }));
+  },
+
+  // Every authority of the given types with its linked-entity count, for the
+  // suggestion job's normalized-name lookup and the FR3.3 survivor rule
+  // (intent 261230 FR3.1-FR3.3). One query per run, not one per cluster.
+  async listByTypesWithMemberCounts(types = []) {
+    const normalized = [...new Set((types || []).map((t) => String(t || '').trim()).filter(Boolean))];
+    if (!normalized.length) return [];
+    const placeholders = normalized.map(() => '?').join(',');
+    const rows = await allAsync(`
+      SELECT a.id, a.authority_type, a.canonical_name, COUNT(e.id) AS member_count
+      FROM authorities a
+      LEFT JOIN entities e ON e.authority_id = a.id
+      WHERE a.authority_type IN (${placeholders})
+      GROUP BY a.id, a.authority_type, a.canonical_name
+      ORDER BY a.id
+    `, normalized);
+    return rows.map((row) => ({ ...row, member_count: Number(row.member_count || 0) }));
   },
 
   async getCount(authorityType = null) {
@@ -1005,10 +1083,12 @@ const authorityLinkSuggestions = {
       LIMIT 1
     `, [entity_id, suggested_authority_id]);
     if (hasAuthorityLink) {
+      // The entity is already linked, so its open suggestion is moot rather
+      // than rejected by anyone (intent 261230 FR6.3).
       if (existing && existing.status === 'pending') {
         await runAsync(`
           UPDATE authority_link_suggestions
-          SET status = 'rejected',
+          SET status = 'superseded',
               reviewed_at = COALESCE(reviewed_at, CURRENT_TIMESTAMP)
           WHERE id = ?
         `, [existing.id]);
@@ -1094,10 +1174,12 @@ const authorityLinkSuggestions = {
       SELECT DISTINCT match_method FROM authority_link_suggestions WHERE match_method IS NOT NULL
     `);
     const byMethod = (methodRows || []).map(r => r.match_method).filter(Boolean);
+    // `superseded` is closed, neither pending nor a rejection (intent 261230 FR6.4).
     return {
       pending: byStatus.pending || 0,
       approved: byStatus.approved || 0,
       rejected: byStatus.rejected || 0,
+      superseded: byStatus.superseded || 0,
       byMethod
     };
   },
@@ -1371,15 +1453,18 @@ const authorityLinkSuggestions = {
             reviewed_by_user_id = ?
         WHERE id = ?
       `, [reviewedByUserId || null, id]);
+      // Siblings are closed as `superseded` with no reviewer: the curator
+      // chose another authority, they did not reject these, so generic-term
+      // learning must not count them (intent 261230 FR6.3, FR8.1).
       await runAsync(`
         UPDATE authority_link_suggestions
-        SET status = 'rejected',
+        SET status = 'superseded',
             reviewed_at = CURRENT_TIMESTAMP,
-            reviewed_by_user_id = ?
+            reviewed_by_user_id = NULL
         WHERE entity_id = ?
           AND id != ?
           AND status = 'pending'
-      `, [reviewedByUserId || null, suggestion.entity_id, id]);
+      `, [suggestion.entity_id, id]);
     };
 
     await runApprove();
@@ -1510,17 +1595,28 @@ async function maybeLearnGenericTermFromSuggestion(details, outcome) {
 
   if (outcome !== 'rejected') return;
 
-  const aggregate = await getAsync(`
-    SELECT
-      COUNT(*) AS seen_count,
-      SUM(CASE WHEN als.status = 'rejected' THEN 1 ELSE 0 END) AS rejected_count
+  // Only curator decisions count (reviewed_by_user_id set): the job's and
+  // the model's reviewer-less closures are not evidence that a name is
+  // generic (intent 261230 FR8.1). Names are compared with
+  // normalizeGenericTerm in JS, the normalizer the matcher uses, so "R. Fisk"
+  // and "R Fisk" count together (FR8.2); SQL LOWER(TRIM()) kept the
+  // punctuation and never matched. The LIKE only narrows the candidate rows.
+  const candidateRows = await allAsync(`
+    SELECT e.canonical_name AS entity_name, a.canonical_name AS authority_name, als.status
     FROM authority_link_suggestions als
     INNER JOIN entities e ON e.id = als.entity_id
     INNER JOIN authorities a ON a.id = als.suggested_authority_id
-    WHERE LOWER(TRIM(e.canonical_name)) = LOWER(TRIM(a.canonical_name))
-      AND e.entity_type = ?
-      AND LOWER(TRIM(e.canonical_name)) = ?
-  `, [details.entity_type, entityName]);
+    WHERE e.entity_type = ?
+      AND als.reviewed_by_user_id IS NOT NULL
+      AND LOWER(e.canonical_name) LIKE ?
+  `, [details.entity_type, `%${entityName.split(' ').join('%')}%`]);
+  const aggregate = { seen_count: 0, rejected_count: 0 };
+  for (const row of candidateRows) {
+    const rowEntityName = normalizeGenericTerm(row.entity_name);
+    if (rowEntityName !== entityName || normalizeGenericTerm(row.authority_name) !== entityName) continue;
+    aggregate.seen_count += 1;
+    if (row.status === 'rejected') aggregate.rejected_count += 1;
+  }
   if (
     Number(aggregate?.rejected_count || 0) >= minRejected
     && Number(aggregate?.seen_count || 0) >= minSeen

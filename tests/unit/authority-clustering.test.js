@@ -1,0 +1,219 @@
+'use strict';
+
+// Regression tests for authority link flapping (intent 261230): the
+// order-independent clustering and the compatible-name rule that replace the
+// pair-by-pair overwrite in utils/worker-authority-suggestion.js. Requirement
+// IDs are from the intent's requirements.md; the behaviour is documented in
+// docs/knowledge-graph-design.md "Authority Suggestion Jobs".
+
+const {
+  classifyHonorific,
+  namesCompatible,
+  buildClusters,
+  chooseClusterTarget,
+  pickSurvivor,
+  normalizedAuthorityKey
+} = require('../../utils/authority-clustering');
+
+function entity(id, canonicalName, entityType = 'person', authorityId = null) {
+  return { id, canonical_name: canonicalName, entity_type: entityType, authority_id: authorityId };
+}
+
+function edge(a, b, method = 'embedding', similarity = 0.95) {
+  return { entityA: a, entityB: b, method, similarity };
+}
+
+function pairIds(pairs) {
+  return pairs.map((p) => [p.entityA.id, p.entityB.id]);
+}
+
+describe('classifyHonorific (FR4.1a)', () => {
+  it.each([
+    ['Mr Royal Fisk', 'male'],
+    ['Mr. Jessop', 'male'],
+    ['MASTER Tom Fisk', 'male'],
+    ['Sir John Fisk', 'male'],
+    ['Mrs Royal Fisk', 'female'],
+    ['Miss Fisk', 'female'],
+    ['Ms. Fisk', 'female'],
+    ['Madame Fisk', 'female'],
+    ['Mme Fisk', 'female'],
+    ['Mlle. Fisk', 'female'],
+    ['Lady Fisk', 'female'],
+    ['Dr. Fisk', 'neutral'],
+    ['Capt Fisk', 'neutral'],
+    ['Royal Fisk', null]
+  ])('%s is %s', (name, expected) => {
+    expect(classifyHonorific(name)).toBe(expected);
+  });
+});
+
+describe('namesCompatible: FR4.1 examples table', () => {
+  it.each([
+    ['person', 'Mr Fisk', 'Mrs Fisk', false],
+    ['person', 'Mr. Jessop', 'Jessop', true],
+    ['person', 'Royal Fisk', 'Royal M. Fisk', true],
+    ['person', 'Fisk', 'Royal Fisk', false],
+    ['person', 'R. Fisk', 'Royal Fisk', false],
+    ['place', 'San Francisco', 'San Francisco, California', false],
+    ['place', 'Victoria', 'Victoria, Vancouver Island', false],
+    ['place', 'New Westminster', 'New Westminster', true]
+  ])('%s: "%s" vs "%s" is compatible=%s', (type, a, b, expected) => {
+    expect(namesCompatible(a, b, type)).toBe(expected);
+    expect(namesCompatible(b, a, type)).toBe(expected);
+  });
+
+  it('a neutral honorific matches a gendered one (FR4.1a)', () => {
+    expect(namesCompatible('Dr Royal Fisk', 'Mrs Royal Fisk', 'person')).toBe(true);
+  });
+
+  it('the place-qualifier rule applies to places only (FR4.1c)', () => {
+    expect(namesCompatible('John Fisk', 'John Fisk Smith', 'person')).toBe(true);
+    expect(namesCompatible('John Fisk', 'John Fisk Smith', 'place')).toBe(false);
+  });
+});
+
+describe('buildClusters (FR1.1, FR4.2, NFR1)', () => {
+  it('FR1.1 example: Mr Royal Fisk / Royal M. Fisk / Mrs Royal Fisk are not linked, in either order', () => {
+    const a = entity(1, 'Mr Royal Fisk');
+    const b = entity(2, 'Royal M. Fisk');
+    const c = entity(3, 'Mrs Royal Fisk');
+
+    const forward = buildClusters({ edges: [edge(a, b), edge(b, c)] });
+    const backward = buildClusters({ edges: [edge(c, b), edge(b, a)] });
+
+    expect(forward.clusters).toEqual([]);
+    expect(pairIds(forward.suggestOnly)).toEqual([[1, 2], [2, 3]]);
+    expect(forward.splitComponentCount).toBe(1);
+    expect(forward.unlinkedBySplitCount).toBe(3);
+    expect(backward).toEqual(forward);
+  });
+
+  it('a compatible component forms one cluster', () => {
+    const a = entity(10, 'Royal Fisk');
+    const b = entity(11, 'Royal M. Fisk');
+    const c = entity(12, 'Mr Royal Fisk');
+    const result = buildClusters({ edges: [edge(b, c, 'embedding'), edge(a, c, 'exact')] });
+    expect(result.clusters).toHaveLength(1);
+    expect(result.clusters[0].members.map((m) => m.id)).toEqual([10, 11, 12]);
+    expect(result.suggestOnly).toEqual([]);
+    expect(result.splitComponentCount).toBe(0);
+  });
+
+  it('an exact-only split keeps the exact groups and suggests the bridge', () => {
+    // 20~21 exact, 22~23 exact, 21~22 embedding bridge; 20 and 23 are an
+    // incompatible pair (one significant token against a qualified place).
+    const p20 = entity(20, 'Victoria', 'place');
+    const p21 = entity(21, 'victoria', 'place');
+    const p22 = entity(22, 'Victoria, Vancouver Island', 'place');
+    const p23 = entity(23, 'Victoria Vancouver Island', 'place');
+    const result = buildClusters({
+      edges: [edge(p20, p21, 'exact'), edge(p22, p23, 'exact'), edge(p21, p22, 'embedding')]
+    });
+    expect(result.clusters.map((c) => c.members.map((m) => m.id))).toEqual([[20, 21], [22, 23]]);
+    expect(pairIds(result.suggestOnly)).toEqual([[21, 22]]);
+    expect(result.splitComponentCount).toBe(1);
+    expect(result.unlinkedBySplitCount).toBe(0);
+  });
+
+  it('keeps input suggest-only pairs and sorts clusters by lowest member id', () => {
+    const a = entity(40, 'Royal Fisk');
+    const b = entity(41, 'Royal Fisk');
+    const c = entity(30, 'John Smith');
+    const d = entity(31, 'John Smith');
+    const e = entity(50, 'Jane Doe');
+    const result = buildClusters({
+      edges: [edge(a, b, 'exact'), edge(c, d, 'exact')],
+      suggestOnly: [edge(e, a, 'embedding', 0.8)]
+    });
+    expect(result.clusters.map((cl) => cl.members[0].id)).toEqual([30, 40]);
+    expect(pairIds(result.suggestOnly)).toEqual([[40, 50]]);
+  });
+});
+
+describe('chooseClusterTarget (FR1.2, FR2.3, FR3.3)', () => {
+  const authority = (id, name, memberCount, type = 'person') => ({
+    id, canonical_name: name, authority_type: type, member_count: memberCount
+  });
+
+  function index(authorities) {
+    const map = new Map();
+    for (const a of authorities) {
+      const key = normalizedAuthorityKey(a.authority_type, a.canonical_name);
+      if (!map.has(key)) map.set(key, []);
+      map.get(key).push(a);
+    }
+    return map;
+  }
+
+  it('the single linked authority wins (FR1.2a)', () => {
+    const cluster = { members: [entity(1, 'Royal Fisk', 'person', 7), entity(2, 'Royal Fisk')] };
+    const target = chooseClusterTarget(cluster, {
+      authoritiesByNormalizedName: index([authority(3, 'Royal Fisk', 99)])
+    });
+    expect(target).toMatchObject({ kind: 'existing', authorityId: 7, reason: 'linked' });
+  });
+
+  it('two linked authorities give a conflicting cluster (FR2.3)', () => {
+    const cluster = {
+      members: [entity(1, 'Royal Fisk', 'person', 9), entity(2, 'Royal Fisk', 'person', 4), entity(3, 'Royal Fisk')]
+    };
+    expect(chooseClusterTarget(cluster, { authoritiesByNormalizedName: new Map() }))
+      .toEqual({ kind: 'conflict', authorityIds: [4, 9] });
+  });
+
+  it('a normalized-name match uses the survivor rule (FR1.2b, FR3.3)', () => {
+    const cluster = { members: [entity(1, 'R Fisk'), entity(2, 'R. Fisk')] };
+    const authorities = [authority(8, 'R. Fisk', 2), authority(5, 'R Fisk', 2), authority(6, 'r fisk', 1)];
+    const target = chooseClusterTarget(cluster, { authoritiesByNormalizedName: index(authorities) });
+    expect(target).toEqual({ kind: 'existing', authorityId: 5, reason: 'normalized_name', duplicateIds: [6, 8] });
+  });
+
+  it('ignores an authority of another type', () => {
+    const cluster = { members: [entity(1, 'Victoria', 'place'), entity(2, 'Victoria', 'place')] };
+    const target = chooseClusterTarget(cluster, {
+      authoritiesByNormalizedName: index([authority(3, 'Victoria', 5, 'person')])
+    });
+    expect(target.kind).toBe('create');
+  });
+
+  it('names a new authority from the most frequent canonical name (FR1.2c)', () => {
+    const cluster = { members: [entity(3, 'Royal M. Fisk'), entity(5, 'Royal Fisk'), entity(9, 'Royal Fisk')] };
+    expect(chooseClusterTarget(cluster, { authoritiesByNormalizedName: new Map() }))
+      .toEqual({ kind: 'create', authorityType: 'person', canonicalName: 'Royal Fisk' });
+  });
+
+  it('breaks a frequency tie by the lowest entity id (FR1.2c)', () => {
+    const cluster = { members: [entity(4, 'Royal Fisk'), entity(2, 'Royal M. Fisk')] };
+    expect(chooseClusterTarget(cluster, { authoritiesByNormalizedName: new Map() }).canonicalName)
+      .toBe('Royal M. Fisk');
+  });
+
+  it('pickSurvivor: most members, then lowest id (FR3.3)', () => {
+    expect(pickSurvivor([authority(4, 'x', 1), authority(2, 'x', 3), authority(3, 'x', 3)]).id).toBe(2);
+    expect(pickSurvivor([])).toBeNull();
+  });
+});
+
+describe('NFR7: compatibility check on a 2,000-member component', () => {
+  it('clusters a generated 2,000-member compatible component in under 5 seconds', () => {
+    // Distinct place names (so every pair goes through the full FR4.1b/c
+    // check, not the exact-match shortcut), chained by embedding edges.
+    const letters = 'abcdefghijklmnopqrstuvwxyz';
+    const word = (i) => letters[Math.floor(i / 676) % 26] + letters[Math.floor(i / 26) % 26] + letters[i % 26];
+    const members = [];
+    for (let i = 0; i < 2000; i += 1) {
+      members.push(entity(i + 1, `Royal Fisk ${word(i)}`, 'place'));
+    }
+    const edges = [];
+    for (let i = 1; i < members.length; i += 1) edges.push(edge(members[i - 1], members[i]));
+
+    const started = Date.now();
+    const result = buildClusters({ edges });
+    const elapsed = Date.now() - started;
+
+    expect(result.clusters).toHaveLength(1);
+    expect(result.clusters[0].members).toHaveLength(2000);
+    expect(elapsed).toBeLessThan(5000);
+  });
+});

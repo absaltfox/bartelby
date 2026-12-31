@@ -368,7 +368,10 @@ describe('extraction worker cycle - attempt logging', () => {
     expect(logLine.mock.calls[0][0]).toContain('attempt 1');
   });
 
-  it('queues a per-collection authority suggestion job after a single extraction completes', async () => {
+  // Authority suggestion jobs start only from an admin (intent 261230 FR5.1;
+  // docs/development-principles.md "Corpus mutations require an explicit
+  // admin trigger"), so completing an extraction queues none.
+  it('does not queue an authority suggestion job after a single extraction completes', async () => {
     const authoritySuggestionCreate = jest.fn(async () => {});
     const hasPendingOrRunning = jest.fn(async () => false);
     // Real shape: documentCollectionsAsync.getByDocumentId returns `collections.*`,
@@ -427,9 +430,8 @@ describe('extraction worker cycle - attempt logging', () => {
     const worker = require('../../utils/worker-extraction');
     await worker.runExtractionWorkerCycle();
 
-    expect(getByDocumentId).toHaveBeenCalledWith(7);
-    expect(hasPendingOrRunning).toHaveBeenCalledWith(42);
-    expect(authoritySuggestionCreate).toHaveBeenCalledWith({ collection_id: 42 });
+    expect(hasPendingOrRunning).not.toHaveBeenCalled();
+    expect(authoritySuggestionCreate).not.toHaveBeenCalled();
   });
 });
 
@@ -866,10 +868,10 @@ describe('extraction batch polling', () => {
     return { extractionJobs, authoritySuggestionCreate, hasPendingOrRunning, getByDocumentId };
   }
 
-  it('queues authority suggestion jobs for collections after successful batch finalization', async () => {
-    // documentCollectionsAsync.getByDocumentId returns `collections.*` rows,
-    // so the collection's primary key is `id`, not `collection_id`.
-    const { authoritySuggestionCreate, hasPendingOrRunning, getByDocumentId } = makeBatchPollingMocks({
+  // Admin-only trigger (intent 261230 FR5.1): batch finalization queues no
+  // authority suggestion job either.
+  it('does not queue authority suggestion jobs after successful batch finalization', async () => {
+    const { authoritySuggestionCreate, hasPendingOrRunning } = makeBatchPollingMocks({
       collectionMemberships: [{ id: 42, name: 'Letters' }],
       alreadyQueued: false
     });
@@ -877,9 +879,8 @@ describe('extraction batch polling', () => {
     const worker = require('../../utils/worker-extraction');
     await worker.pollRunningExtractionBatches();
 
-    expect(getByDocumentId).toHaveBeenCalledWith(7);
-    expect(hasPendingOrRunning).toHaveBeenCalledWith(42);
-    expect(authoritySuggestionCreate).toHaveBeenCalledWith({ collection_id: 42 });
+    expect(hasPendingOrRunning).not.toHaveBeenCalled();
+    expect(authoritySuggestionCreate).not.toHaveBeenCalled();
   });
 
   it('skips authority suggestion when one is already pending for the collection', async () => {
@@ -894,7 +895,7 @@ describe('extraction batch polling', () => {
     expect(authoritySuggestionCreate).not.toHaveBeenCalled();
   });
 
-  it('queues authority suggestion once per collection across multiple documents in a batch', async () => {
+  it('does not queue authority suggestion for any collection across multiple documents in a batch', async () => {
     jest.doMock('../../utils/worker-runtime', () => ({
       MAX_RETRIES: 3,
       COOLDOWN_MS: 0,
@@ -989,8 +990,8 @@ describe('extraction batch polling', () => {
     const worker = require('../../utils/worker-extraction');
     await worker.pollRunningExtractionBatches();
 
-    // Both documents share collection 99 — suggestion job should only be created once
-    expect(authoritySuggestionCreate).toHaveBeenCalledTimes(1);
-    expect(authoritySuggestionCreate).toHaveBeenCalledWith({ collection_id: 99 });
+    // Admin-only trigger (intent 261230 FR5.1): no job for collection 99.
+    expect(hasPendingOrRunning).not.toHaveBeenCalled();
+    expect(authoritySuggestionCreate).not.toHaveBeenCalled();
   });
 });

@@ -416,7 +416,16 @@ router.post('/api/authority-suggestion/:id/fail', asyncHandler(async (req, res) 
 // auto-memory rule that failed jobs require admin-triggered retry.
 router.post('/api/authority-suggestion/:id/retry', asyncHandler(async (req, res) => {
   const jobId = parseInt(req.params.id);
-  const result = await authoritySuggestionJobsAsync.retry(jobId);
+  let result;
+  try {
+    result = await authoritySuggestionJobsAsync.retry(jobId);
+  } catch (err) {
+    // Intent 261230 review R-07: create() refuses while an authority repair
+    // holds its lease (docs/background-jobs.md "Authority suggestion failure
+    // visibility & retry"). The bulk retry above skips such a job uncounted.
+    if (err.code !== authoritySuggestionJobsAsync.REPAIR_IN_PROGRESS_CODE) throw err;
+    return res.status(409).json({ error: err.message });
+  }
   if (result.status === 'not_found') return res.status(404).json({ error: 'Not found' });
   if (result.status === 'not_failed') return res.status(409).json({ error: 'Job is not in a retryable state.' });
   if (result.status === 'already_queued') {

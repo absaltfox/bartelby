@@ -214,6 +214,9 @@ mutations, and must be able to inspect prior state before mutating.
 
 - `views/admin/authority-backfill.ejs` — collection-scoped authority suggestion
   run
+- `views/admin/authority-repair.ejs` — authority repair (merge normalized
+  duplicates, delete unused authorities, relabel automatic rejections), with a
+  dry-run preview before the POST
 - `views/admin/knowledge.ejs` — document/collection re-extraction and authority
   re-suggestion
 - `views/admin/extraction-jobs.ejs` — retry / re-run

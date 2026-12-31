@@ -158,7 +158,7 @@ describe('admin authority suggestions AJAX', () => {
     expect(res.body.suggestions.map(s => s.id)).not.toContain(suggestionId);
   });
 
-  it('existing pending suggestions for an entity are rejected when authority is assigned', async () => {
+  it('existing pending suggestions for an entity are superseded when authority is assigned', async () => {
     const { entityId, suggestionId } = await seedSuggestion(db, {
       entityName: 'assignment-rejects-pending-entity',
       authorityName: 'assignment-rejects-pending-authority'
@@ -170,8 +170,9 @@ describe('admin authority suggestions AJAX', () => {
 
     await db.entitiesAsync.assignAuthority(entityId, assignedAuthorityId);
 
+    // Closed as superseded, not a reviewer-less rejection (intent 261230 FR6.3).
     const row = await db.authorityLinkSuggestionsAsync.getById(suggestionId);
-    expect(row.status).toBe('rejected');
+    expect(row.status).toBe('superseded');
     expect(row.reviewed_at).toBeTruthy();
     const rows = await db.authorityLinkSuggestionsAsync.list('pending', 1000);
     expect(rows.map(s => s.id)).not.toContain(suggestionId);
@@ -406,7 +407,9 @@ describe('admin authority suggestions AJAX', () => {
     const target = await db.authorityLinkSuggestionsAsync.getById(targetId);
     const sibling = await db.authorityLinkSuggestionsAsync.getById(siblingId);
     expect(target.status).toBe('approved');
-    expect(sibling.status).toBe('rejected');
+    // The curator chose another authority; the sibling is superseded, not
+    // rejected, so generic-term learning does not count it (intent 261230 FR6.3, FR8.1).
+    expect(sibling.status).toBe('superseded');
 
     const entity = await db.entitiesAsync.getById(entityId);
     expect(entity.authority_id).toBe(authA);

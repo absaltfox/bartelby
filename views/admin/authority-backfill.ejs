@@ -17,6 +17,10 @@
       <span>Run the authority suggestion pipeline per collection.</span>
       <span class="entity-meta__sep" aria-hidden="true">·</span>
       <span>Collections with sentiment enabled appear first.</span>
+      <span class="entity-meta__sep" aria-hidden="true">·</span>
+      <span>Extraction no longer starts these jobs; the unlinked count shows which collections are waiting.</span>
+      <span class="entity-meta__sep" aria-hidden="true">·</span>
+      <a href="/admin/knowledge/authorities/repair">Repair duplicate and unused authorities</a>
     </p>
   </div>
 
@@ -57,7 +61,11 @@
                   <span class="status-badge muted">disabled</span>
                 <% } %>
               </td>
-              <td><%= c.entity_count %> entities</td>
+              <td>
+                <%= c.entity_count %> entities
+                <span class="entity-meta__sep" aria-hidden="true">·</span>
+                <span class="<%= Number(c.unlinked_entity_count || 0) > 0 ? '' : 'muted' %>"><%= Number(c.unlinked_entity_count || 0) %> unlinked</span>
+              </td>
               <td>
                 <% if (c.has_pending_suggestion_job) { %>
                   <span class="status-badge status-running">pending / running</span>
