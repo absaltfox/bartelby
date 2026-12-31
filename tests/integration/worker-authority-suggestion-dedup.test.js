@@ -28,7 +28,7 @@ beforeAll(async () => {
 }, 180_000);
 
 describe('authority suggestion worker dedup', () => {
-  it('calls assignAuthority once per unique entity even when multiple pairs share the same name', async () => {
+  it('writes each unique entity\'s link once even when multiple pairs share the same name', async () => {
     const { runAuthoritySuggestionWorkerCycle } = require('../../utils/worker-authority-suggestion');
 
     const collectionId = await db.collectionsAsync.create({
@@ -38,8 +38,9 @@ describe('authority suggestion worker dedup', () => {
     });
 
     // Three person entities with identical canonical names — produces C(3,2)=3 pairs,
-    // all auto_approve_exact. Without dedup the worker calls assignAuthority 6 times
-    // (entityA + entityB for each pair); with dedup it should call it exactly 3 times.
+    // all auto_approve_exact. The job clusters them and writes each entity once
+    // through linkAuthorityIfUnset (intent 261230 FR1.3; it used assignAuthority
+    // per pair before), so exactly 3 link writes.
     const entityIds = [];
     for (let i = 0; i < 3; i++) {
       const docId = await db.documentsAsync.create({
@@ -74,12 +75,12 @@ describe('authority suggestion worker dedup', () => {
       auto_approve_threshold: 2 // above max cosine — only exact-name path triggers
     });
 
-    const spy = jest.spyOn(db.entitiesAsync, 'assignAuthority');
+    const spy = jest.spyOn(db.entitiesAsync, 'linkAuthorityIfUnset');
     spy.mockClear();
 
     await runAuthoritySuggestionWorkerCycle();
 
-    // Should be called exactly once per unique entity (3), not twice per entity (6)
+    // Exactly once per unique entity (3), not once per pair side (6)
     expect(spy).toHaveBeenCalledTimes(entityIds.length);
 
     spy.mockRestore();

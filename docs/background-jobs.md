@@ -305,6 +305,88 @@ endpoint, preserving "One Canonical Backend Path per Workflow"
 Per the standing project rule, no automatic retries are scheduled —
 all retries are admin-triggered.
 
+**Starting a job (intent 261230, 2026-12-30):** extraction no longer queues
+authority suggestion jobs; they start only from an admin. The full-corpus
+trigger (`POST /admin/knowledge/authorities/suggestion-jobs`) refuses while a
+full-corpus job is queued or running, as the collection trigger does for its
+collection.
+
+**Transient errors:** the job's database writes go through a retry
+(`withTransientRetry` in `utils/worker-authority-suggestion.js`): up to 5
+attempts with 1s, 2s, 4s, 8s backoff for errors `isTransientError`
+(`utils/worker-runtime.js`) classifies as transient, such as `ECONNRESET`. The
+cap matches the IIIF sync's five transient requeues. A run survives a short
+Turso outage instead of failing on the first dropped connection. This is a
+retry inside a running job, not a scheduled job retry.
+
+**One transaction per cluster:** each cluster's writes (a created authority,
+its links with their `entity_changes` rows and suggestion status changes, and
+any suggestions) commit together in one transaction, and the transient retry
+wraps the whole cluster rather than each statement, so a cluster is never left
+half linked and a retried cluster is written once. The job's in-memory counts
+change only after the commit. Outside clusters (suggest-only suggestions, log
+lines, progress) each write is retried on its own.
+
+**Progress and heartbeat:** v95 adds `progress_json` and `heartbeat_at` to
+`authority_suggestion_jobs`. The job saves its counts (clusters planned and
+written, links, suggestions, authorities created, conflicting clusters, links
+skipped because someone linked the entity while the job ran, split
+components, entities left unlinked by a split, dropped suggest-only pairs,
+pairs skipped as generic) every 25 clusters, every 100 suggest-only pairs and
+at the end, and `getSummaries` returns them for the Jobs page.
+
+**A link made while the job runs:** when the guarded link write finds that
+someone linked a cluster member after the job read the cluster's links, the
+job re-reads it. On another authority the cluster is treated as conflicting
+from that point: no further links, and its remaining unlinked members get one
+suggestion per authority. The skipped link is counted and logged.
+
+**Status guards:** `markDone`, `markFailed` and `updateProgress` apply only
+to a job that is still `running`, as the transcription and extraction twins
+do. A job an admin force-failed stays failed: the worker stops at its next
+progress save and does not overwrite `failed` with `done`. On an error the
+job writes its `ERROR` log line in its own try/catch, saves its progress, then
+marks itself failed through the transient retry, so a failing log write (often
+the same outage) cannot leave it `running`.
+
+**Retry continues the work:** the job links only entities whose
+`authority_id` is NULL and writes each entity once, so a retried job
+recomputes its pairs and clusters from current data and writes only what the
+failed run did not; links a curator made in between are kept. `retry()`
+copies the failed job's `progress_json` to the new row, and the new job adds
+its own work counts (links, suggestions, authorities created, conflicting
+clusters, skipped links) to it, so those totals (and `auto_approved_count`)
+cover the whole operation. The counts that describe the data set (split
+components, entities left unlinked by a split, dropped suggest-only pairs,
+pairs skipped as generic) are recomputed by each pass and replace the carried
+values rather than adding to them. A server restart still marks a running job failed through
+the stale-job recovery in `initializeSchema()`; an admin Retry continues it.
+
+**The authority repair and suggestion jobs exclude each other (intent 261230
+review R-07):** a job links entities to the authority ids it read when it
+started, and the repair (`/admin/knowledge/authorities/repair`) merges and
+deletes authorities, so the two never overlap, in either direction. The
+repair apply first takes a lease, the `settings` row `authority_repair_lease`
+(value: the apply's ISO start time, `''` when released), with one guarded
+write that succeeds only when no live lease exists; it then refuses if any
+suggestion job is queued or running, and releases the lease in a `finally`.
+While the lease is live, `authoritySuggestionJobs.create()` (a guarded
+`INSERT ... SELECT ... WHERE NOT EXISTS`) refuses with a 409 error, so both
+admin triggers and the Jobs page retry refuse with a message, and
+`claimNextQueued()` leaves a queued job queued. A second apply refuses while
+the lease is live. A lease older than 15 minutes counts as released, so a
+request that crashed without releasing it blocks jobs for at most 15 minutes;
+a long apply renews it every 25 merge groups and before its deletes.
+
+**A stuck job blocking the repair (review R-08):** a job left in `running` by
+a crashed worker blocks the repair until the stale-job recovery at the next
+restart. The repair preview's notice and the refused apply's message name the
+blocking job and show its last heartbeat (`heartbeat_at`, UTC). If the
+heartbeat of a running job has stopped advancing, force-fail it from the Jobs
+page (`/admin/jobs`, `POST /admin/jobs/api/authority-suggestion/:id/fail`),
+then apply the repair; Retry continues the job's work afterwards. A queued job
+has no heartbeat until the worker starts it.
+
 ## Title & summary backfill (added 2026-07-11)
 
 Triggered per-collection from the admin collection card ("Backfill

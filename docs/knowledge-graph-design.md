@@ -100,20 +100,130 @@ possible node at once.
 
 - Stored in `authority_suggestion_jobs`
 - An async job type registered in the background worker loop
-- Runs a four-stage pipeline: normalise → fuzzy pre-filter (inverted token
-  index) → embed (`all-MiniLM-L6-v2` via `@xenova/transformers`) → write
-  suggestions
-- Triggered automatically after extraction completes for a collection's
-  document, or manually from the admin UI (per-collection or full-corpus)
-- High-confidence pairs (≥ 0.92 cosine) are auto-approved; mid-confidence
-  (0.75–0.91) enter the pending review queue; below 0.75 are discarded. Exact
-  canonical-name matches for `person` and `place` entities can auto-approve at
-  the pending threshold when neither name matches an active generic authority
-  term. Other entity types keep the embedding auto-approval threshold unless
-  reviewed by a human.
+- Runs a staged pipeline: normalise → fuzzy pre-filter (inverted token
+  index) → embed (`all-MiniLM-L6-v2` via `@huggingface/transformers`) →
+  decide every pair → cluster → write links and suggestions
+- Started only by an admin, from the Knowledge page (full corpus) or the
+  authority backfill page (per collection). Extraction does not queue it:
+  the job writes authority links, and corpus mutations need an explicit admin
+  trigger (`docs/development-principles.md`). The full-corpus trigger refuses
+  while a full-corpus job is queued or running, as the collection trigger
+  does for its collection.
+- High-confidence pairs (≥ 0.92 cosine) are auto-approvable; mid-confidence
+  (0.75–0.91) are suggest-only; below 0.75 are discarded. Exact
+  canonical-name matches for `person` and `place` entities are
+  auto-approvable at the pending threshold when neither name matches an
+  active generic authority term. Other entity types keep the embedding
+  auto-approval threshold unless reviewed by a human.
 - Active generic authority terms suppress exact bare-name suggestions before
   they reach review. These terms live in `authority_generic_terms` and are
   managed from Knowledge → Generic Terms.
+
+**Clustering, one write per entity (intent 261230, 2026-12-30):** The job
+decides every candidate pair of a run before it writes anything
+(`utils/authority-clustering.js`). It used to write each pair's authority onto
+both entities as it went, so an entity paired with differently named partners
+was relinked once per pair and ended wherever the last pair put it. Now:
+
+1. An auto-approvable pair whose names are compatible (below) is an edge.
+   Clusters are the connected components of the edges, so the result does
+   not depend on the order pairs are visited in.
+2. A component in which every pair of member names is compatible is one
+   cluster. A component holding an incompatible pair is split: its exact-match
+   edges alone define the clusters, and each embedding edge that joined two
+   of them becomes suggest-only. An exact group that still holds an
+   incompatible pair (`Mr Fisk` ~ `Fisk` ~ `Mrs Fisk`) links nobody. So
+   A~B and B~C never link an incompatible A and C.
+3. Each cluster gets one target, in this order: the single authority already
+   linked to some of its members; else an existing authority of the same type
+   whose `normalizeForMatching` name equals a member's (so `R. Fisk` and
+   `R Fisk` share one authority); else a new authority named from the
+   cluster's most frequent canonical name, ties to the lowest entity id.
+   Among several authorities sharing a normalized name, the survivor is the
+   one with the most linked entities, ties to the lowest id; the job log
+   reports the duplicates for the repair action.
+4. When a cluster's members are already linked to two or more different
+   authorities, the job links none of its unlinked members and gives each one
+   pending suggestion per authority, leaving the choice (or a merge) to a
+   curator. The same happens when a curator links a member while the job is
+   writing that cluster (the guarded write finds the entity already linked to
+   another authority): from that member on, the cluster counts as conflicting,
+   so the members the job linked earlier in the cluster stay linked to its
+   target, the remaining unlinked members get suggestions instead, and the job
+   log and its conflicting-cluster and skipped-link counts record it. Such a
+   cluster ends partly linked, across two authorities, for a curator to
+   resolve (review R-09).
+5. **The job never overwrites a link.** It links only entities whose
+   `authority_id` is NULL, with one guarded write per entity
+   (`entities.linkAuthorityIfUnset`). Changing an established link stays with
+   the curator's merge and reassign workflows. A rerun over unchanged data
+   writes nothing.
+6. Each link adds an `entity_changes` row (`field = 'authority_id'`, old NULL,
+   no user, `change_note` naming the job id and match method). The entity's
+   pending suggestion for that authority becomes `approved` with no reviewer,
+   and its other pending suggestions become `superseded`.
+7. A suggest-only pair produces a pending suggestion toward an authority that
+   already exists for its partner (or by normalized name). The job creates an
+   authority only for a cluster it links, never for a pair it only suggests;
+   a suggest-only pair with no authority produces nothing and is counted.
+
+**Compatible names (auto-approval, intent 261230):** two names are
+compatible when they have no honorific mismatch and, unless they are an exact
+normalized match, each has at least two significant tokens and (places only)
+neither is the other plus a qualifier. The leading honorific of each raw name
+is male (`mr`, `master`, `sir`), female (`mrs`, `miss`, `ms`, `madam`,
+`madame`, `mme`, `mlle`, `lady`) or neutral (any other honorific
+`normalizeForMatching` strips); male against female is a mismatch. A
+significant token has two or more letters and is not a pipeline stopword, so
+an initial is not one. The honorific check also stops exact-match pairs,
+because `normalizeForMatching` strips honorifics.
+
+| Type | Name 1 | Name 2 | Exact normalized match? | Compatible? | Why |
+|---|---|---|---|---|---|
+| person | Mr Fisk | Mrs Fisk | yes | no | male vs female honorific |
+| person | Mr. Jessop | Jessop | yes | yes | exact match, no honorific mismatch |
+| person | Royal Fisk | Royal M. Fisk | no | yes | two significant tokens each |
+| person | Fisk | Royal Fisk | no | no | "Fisk" has one significant token |
+| person | R. Fisk | Royal Fisk | no | no | "R. Fisk" has one significant token |
+| place | San Francisco | San Francisco, California | no | no | leading-prefix qualifier |
+| place | Victoria | Victoria, Vancouver Island | no | no | one significant token and a qualifier |
+| place | New Westminster | New Westminster | yes | yes | exact match |
+
+**Progress and counts:** the job saves `progress_json` (clusters planned and
+written, links, suggestions, authorities created, conflicting clusters, split
+components, entities left unlinked by a split, suggest-only pairs dropped for
+want of an authority, pairs skipped as generic) and `heartbeat_at` every 25
+clusters and at the end. Its log carries one summary line per phase and one
+line per conflicting or split cluster, not one per link. Retry, transient
+errors and status guards are in
+[docs/background-jobs.md](./background-jobs.md) "Authority suggestion failure
+visibility & retry".
+
+**Authority repair (intent 261230):** `GET /admin/knowledge/authorities/repair`
+previews, and `POST` (admin-only, CSRF-checked, audited as
+`admin.authority_repair_applied`) applies, four idempotent repairs of the
+damage the old job left (`utils/authority-repair.js`): merge authorities of
+the same type and normalized name into the survivor through the authority merge
+path, writing one `entity_changes` row per moved entity (`field`
+`authority_id`, old and new ids, the applying admin, and a note naming the
+repair and the merged authority), because the merge path itself moves members
+by a bulk update and records nothing per entity; delete an authority only when no entity links to it, no suggestion of
+any status references it, and it has no description, properties or external
+identifier (anything else is kept and listed as "kept, could not confirm
+unused"; the only references to `authorities(id)` are
+`entities.authority_id` and `authority_link_suggestions.suggested_authority_id`,
+and any other referencing table found at run time stops every delete);
+relabel reviewer-less `rejected` suggestions as `superseded`; and clear
+`authority_id = 0` to NULL. Each kind runs in its own transaction (each merge
+group in its own), so applying again finishes an interrupted apply and
+otherwise changes nothing. The apply is refused, and the preview shows a
+running-job chip instead of the button, while any authority suggestion job is
+queued or running: the job links entities to the authority ids it read when it
+started, so a merge or delete underneath it could leave a link to a removed
+authority. In the other direction, the apply holds a lease while it runs, so no
+suggestion job can be queued or claimed until it finishes (details in
+[docs/background-jobs.md](./background-jobs.md) "Authority suggestion failure
+visibility & retry"). Linked from the backfill page.
 
 **Containment shortcut in fuzzy pre-filter (A2.1, added 2026-06-13):** Alongside
 the max-denominator `similarityScore`, the fuzzy pre-filter also promotes any
@@ -143,6 +253,11 @@ only and don't short-circuit curator review.
 - Represent medium-confidence candidate links from an entity to an existing
   authority
 - Remain review metadata until explicitly approved
+- Status is `pending`, `approved`, `rejected` or `superseded`. `superseded`
+  (intent 261230) closes a suggestion nobody rejected: the entity was linked
+  by a curator, by the job, or by approving a sibling suggestion. It is not
+  pending, is not counted as a rejection, and is never fed to generic-term
+  learning. `rejected` is a curator's decision.
 
 **Suggestion disambiguation grouping (curator-velocity U3, added 2026-06-12):**
 When an entity has two or more pending authority-link suggestions, they are
@@ -154,15 +269,14 @@ rather than separate rows.
 Two transactional endpoints enable grouped resolution:
 
 - `POST /admin/knowledge/authorities/suggestions/disambiguation/:entityId/approve` —
-  Approve one suggested authority link, cascade-reject all other pending
-  suggestions for that entity, and create the entity-to-authority link. Request
-  body: `{ suggestionId: number }`. Returns: `{ success, entityId,
-  approvedSuggestionId, removedSiblingIds }`.
+  Approve the chosen authority's pending suggestion, reject the entity's other
+  pending suggestions (with the curator as reviewer), and link the entity to
+  the chosen authority. Request body: `{ authorityId: number }`. Returns:
+  `{ success: true }`.
 - `POST /admin/knowledge/authorities/suggestions/disambiguation/:entityId/new-authority` —
-  Reject all pending suggestions for the entity and create a new authority with
-  provided metadata, then link the entity to it. Request body: `{ authorityType,
-  canonicalName, description?, properties? }`. Returns: `{ success, entityId,
-  authorityId, removedSuggestionIds }`.
+  Reject all pending suggestions for the entity, create a new authority copying
+  the entity's type and canonical name, and link the entity to it. The request
+  body is ignored. Returns: `{ success: true, authorityId }`.
 
 Both endpoints preserve atomicity and audit logging. Per
 [docs/reviews/2026-05-31-entity-extraction-historian-lens.md](../docs/reviews/2026-05-31-entity-extraction-historian-lens.md),
@@ -680,11 +794,13 @@ never auto-queued post-fix.
 
 ### Authority Suggestion (post-extraction)
 
-- After each extraction job completes, a scoped `authority_suggestion_job` is
-  automatically queued for any collection the document belongs to, provided no
-  suggestion job is already pending or running for that collection (debounce)
-- Curators can also trigger a per-collection or full-corpus suggestion run
-  manually from the Knowledge → Authorities admin page
+- Completing an extraction does **not** queue an authority suggestion job
+  (intent 261230; it did until 2026-12-30). The job writes authority links,
+  so it starts only from an admin: per collection from the backfill page, or
+  for the full corpus from the Knowledge page
+  (`docs/development-principles.md` "Corpus mutations require an explicit
+  admin trigger"). The backfill page shows each collection's entities with no
+  authority, so an admin can see which collections are waiting.
 - Legacy entities that predate the async suggestion pipeline can be reprocessed
   by running the suggestion job manually
 - Pending authority-link suggestions that predate a narrower auto-approval rule
@@ -698,9 +814,10 @@ suggestion pipeline must be re-run across the corpus — after a fix to
 the embedding worker, the fuzzy pre-filter, or any other pipeline
 component — the canonical admin path is `/admin/knowledge/authorities/backfill`.
 The page lists collections in `sentiment_enabled DESC` order with
-entity-count preview-of-scope; one click per collection. The per-row
-submit reuses the same idempotent POST endpoint as post-extraction
-auto-queueing, ensuring a single canonical write path. See
+entity-count preview-of-scope and the count of unlinked entities; one click
+per collection. The per-row submit is the collection trigger
+(`POST /admin/knowledge/authorities/suggestion-jobs/collection/:id`), which
+refuses while that collection has a job queued or running. See
 [docs/background-jobs.md](./background-jobs.md) for retry semantics
 and failure visibility.
 
@@ -928,14 +1045,20 @@ Generic-term learning is controlled by
 `authority_generic_learning_min_rejections`, and
 `authority_generic_learning_min_seen`. Repeated rejections of exact-name
 authority suggestions can create a `suggested` term once the configured counts
-are met. Extraction can also store a `genericity` hint in entity properties and
+are met. Learning counts only curator decisions (suggestions with a
+`reviewed_by_user_id`), never the reviewer-less closures that automatic paths
+make, and compares names with `normalizeGenericTerm`, the normalizer the
+matcher uses, so `R. Fisk` and `R Fisk` count together (intent 261230).
+Extraction can also store a `genericity` hint in entity properties and
 propose terms, but those hints do not suppress linking unless a curator
 approves the term.
 
 Suggestions are only actionable for entities that do not already have an
 authority link. If an entity is already linked to any authority, new suggestion
 writes are skipped and any existing pending suggestions for that entity are
-reconciled to `rejected`; changing an established authority assignment should
+reconciled to `superseded` (they were `rejected` with no reviewer until intent
+261230); a curator assign, reassign or unlink through `assignAuthority` does
+the same, and unlink stores NULL. Changing an established authority assignment should
 happen through the explicit authority merge/reassignment workflows instead of
 the suggestion queue. Schema initialization cleans up existing stale rows, and
 future authority assignment/write paths normalize pending suggestions for the
@@ -945,9 +1068,10 @@ also defensively exclude any already-linked residue.
 Per-row actions are handled via JSON endpoints:
 
 - `POST /admin/knowledge/authorities/suggestions/:id/approve` →
-  `{ success, suggestionId, removedSiblingIds }`. Approve cascade-rejects all
-  other pending suggestions for the same entity; their ids are returned so the
-  client can fade them out of the list.
+  `{ success, suggestionId, removedSiblingIds }`. Approve closes all other
+  pending suggestions for the same entity as `superseded` (no reviewer, so
+  they do not count as rejections); their ids are returned so the client can
+  fade them out of the list.
 - `POST /admin/knowledge/authorities/suggestions/:id/reject` →
   `{ success, suggestionId }`. No sibling effect.
 

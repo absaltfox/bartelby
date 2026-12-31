@@ -8,6 +8,12 @@ process.env.STORAGE_DRIVER = 'local';
 
 let db;
 
+// markFailed applies only to a running job (intent 261230 FR9.4), so
+// fixtures start the job the way the worker's claim does.
+async function markRunning(id) {
+  await db.runAsync("UPDATE authority_suggestion_jobs SET status = 'running' WHERE id = ?", [id]);
+}
+
 beforeAll(async () => {
   jest.resetModules();
   const server = require('../../server');
@@ -18,6 +24,7 @@ beforeAll(async () => {
 describe('adminJobsAsync — authority_suggestion type', () => {
   it('includes authority_suggestion in typeCounts on getCounts({status:all, type:all})', async () => {
     const j1 = await db.authoritySuggestionJobsAsync.create({ collection_id: null });
+    await markRunning(j1);
     await db.authoritySuggestionJobsAsync.markFailed(j1, 'boom');
     const j2 = await db.authoritySuggestionJobsAsync.create({ collection_id: null });
 
@@ -28,6 +35,7 @@ describe('adminJobsAsync — authority_suggestion type', () => {
 
   it('returns only authority_suggestion rows when typeFilter=authority_suggestion', async () => {
     const failedId = await db.authoritySuggestionJobsAsync.create({ collection_id: null });
+    await markRunning(failedId);
     await db.authoritySuggestionJobsAsync.markFailed(failedId, 'Protobuf parsing failed.');
 
     const jobs = await db.adminJobsAsync.getPage(50, 0, 'failed', 'authority_suggestion');

@@ -25,6 +25,12 @@ async function setWindow(jobId, startedAt, completedAt) {
   `, [startedAt, completedAt, jobId]);
 }
 
+// markDone applies only to a running job (intent 261230 FR9.4), so fixtures
+// start the job the way the worker's claim does.
+async function markRunning(jobId) {
+  await db.runAsync("UPDATE authority_suggestion_jobs SET status = 'running' WHERE id = ?", [jobId]);
+}
+
 async function setSuggestionCreatedAt(suggestionId, createdAt) {
   await db.runAsync(`
     UPDATE authority_link_suggestions SET created_at = ? WHERE id = ?
@@ -34,6 +40,7 @@ async function setSuggestionCreatedAt(suggestionId, createdAt) {
 describe('authority_suggestion summaries expose confidence distribution', () => {
   it('reports min, max, distinct confidence counts across suggestions within the job window, excluding suggestions outside it', async () => {
     const jobId = await db.authoritySuggestionJobsAsync.create({ collection_id: null });
+    await markRunning(jobId);
     await db.authoritySuggestionJobsAsync.markDone(jobId, {
       entityCount: 10, candidateCount: 6, suggestionCount: 3, autoApprovedCount: 0
     });
@@ -66,6 +73,7 @@ describe('authority_suggestion summaries expose confidence distribution', () => 
 
   it('reports null/zero confidence stats for a job with no suggestions in its window', async () => {
     const jobId = await db.authoritySuggestionJobsAsync.create({ collection_id: null });
+    await markRunning(jobId);
     await db.authoritySuggestionJobsAsync.markDone(jobId, {
       entityCount: 0, candidateCount: 0, suggestionCount: 0, autoApprovedCount: 0
     });

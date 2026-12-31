@@ -55,10 +55,15 @@ describe('authority suggestion worker', () => {
     await db.documentCollectionsAsync.add(docAId, collectionId);
     await db.documentCollectionsAsync.add(docBId, collectionId);
 
-    // Entity from doc A
+    // Entity from doc A, already linked to an authority. A suggest-only pair
+    // points the unlinked entity at an authority that exists; the job no
+    // longer creates one for a pair it only suggests (intent 261230 FR3.4).
+    const aliceAuthorityId = await db.authoritiesAsync.create({
+      authority_type: 'person', canonical_name: 'Alice Reed', description: null, properties: {}
+    });
     const entityAId = await db.entitiesAsync.create({
       entity_type: 'person', canonical_name: 'Alice Reed',
-      description: null, properties: {}
+      description: null, properties: {}, authority_id: Number(aliceAuthorityId)
     });
     await db.entityAliasesAsync.createIfMissing({ entity_id: entityAId, alias: 'Alice Reed', source: 'extracted' });
 

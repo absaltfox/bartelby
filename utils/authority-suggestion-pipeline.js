@@ -233,6 +233,7 @@ async function scorePairs(pairs, embedFn, entityTextFn) {
 }
 
 module.exports = {
+  STOPWORDS,
   buildCandidatePairs,
   buildGenericTermMatcher,
   cosineSimilarity,

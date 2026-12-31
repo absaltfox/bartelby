@@ -1,0 +1,184 @@
+<%- include('../partials/header', { pageTitle: 'Authority Repair', query: '' }) %>
+
+<%# Authority repair preview and apply (intent 261230 FR10). Shell and child
+    order per docs/ui-template-standards.md "Knowledge Workbench Rail"; the
+    single destructive POST sits in the danger zone with the shared
+    data-confirm-message dialog ("Danger zone"); no inline script. %>
+<div class="admin-page admin-page--workspace">
+  <%- include('../partials/admin-nav') %>
+  <%- include('../partials/knowledge-nav', { activeKnowledgePage: typeof activeKnowledgePage !== 'undefined' ? activeKnowledgePage : 'authority-backfill' }) %>
+
+  <%- include('../partials/breadcrumbs', { crumbs: [
+    { label: 'Admin', href: '/admin' },
+    { label: 'Knowledge', href: '/admin/knowledge' },
+    { label: 'Authorities', href: '/admin/knowledge/authorities' },
+    { label: 'Repair' }
+  ] }) %>
+
+  <div class="admin-header entity-header">
+    <h1>Authority Repair</h1>
+    <p class="entity-meta">
+      <span>Preview of the repairs below; nothing changes until you apply them.</span>
+      <span class="entity-meta__sep" aria-hidden="true">·</span>
+      <span>Applying again changes nothing that is already repaired.</span>
+    </p>
+  </div>
+
+  <% if (typeof errorMessage !== 'undefined' && errorMessage) { %>
+    <div class="callout callout--error"><%= errorMessage %></div>
+  <% } %>
+
+  <% if (applied) { %>
+    <div class="callout callout--info">
+      Repair applied: <%= applied.merged %> authorit<%= applied.merged === 1 ? 'y' : 'ies' %> merged,
+      <%= applied.deleted %> deleted, <%= applied.relabeled %> suggestion<%= applied.relabeled === 1 ? '' : 's' %> relabelled superseded,
+      <%= applied.cleared %> empty link<%= applied.cleared === 1 ? '' : 's' %> cleared.
+    </div>
+    <% if (applied.mergeErrors > 0) { %>
+      <div class="callout callout--error"><%= applied.mergeErrors %> duplicate group<%= applied.mergeErrors === 1 ? '' : 's' %> could not be merged; see the server log.</div>
+    <% } %>
+  <% } %>
+
+  <div class="workflows-table-wrap">
+    <table class="workflows-table workflows-table--auto">
+      <thead>
+        <tr>
+          <th scope="col">Repair</th>
+          <th scope="col">Count</th>
+          <th scope="col">What it does</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Merge duplicate authorities</td>
+          <td><%= plan.counts.mergedAuthorities %> in <%= plan.counts.mergeGroups %> group<%= plan.counts.mergeGroups === 1 ? '' : 's' %></td>
+          <td>Same type and same normalized name; members and suggestions move to the authority with the most members (lowest id on a tie).</td>
+        </tr>
+        <tr>
+          <td>Delete unused authorities</td>
+          <td><%= plan.counts.deletableAuthorities %></td>
+          <td>No linked entity, no suggestion of any status, no description, properties or external identifier.</td>
+        </tr>
+        <tr>
+          <td>Keep unconfirmed authorities</td>
+          <td><%= plan.counts.keptAuthorities %></td>
+          <td>Unused by links and suggestions but carrying data; kept, could not confirm unused.</td>
+        </tr>
+        <tr>
+          <td>Relabel automatic rejections</td>
+          <td><%= plan.counts.rejectedWithoutReviewer %></td>
+          <td>Rejected suggestions with no reviewer become superseded, so they no longer count as curator rejections.</td>
+        </tr>
+        <tr>
+          <td>Clear empty links</td>
+          <td><%= plan.counts.zeroLinks %></td>
+          <td>Entities stored with authority id 0 become unlinked.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <% if (plan.unknownTables && plan.unknownTables.length) { %>
+    <div class="callout callout--error">Another table references authorities (<%= plan.unknownTables.join(', ') %>), so no authority will be deleted.</div>
+  <% } %>
+
+  <% if (plan.samples.mergeGroups.length) { %>
+    <section class="settings-section" aria-labelledby="repair-merge-heading">
+      <h2 id="repair-merge-heading">Duplicate groups</h2>
+      <ul>
+        <% plan.samples.mergeGroups.forEach(function(group) { %>
+          <li>
+            Keep <a href="/admin/knowledge/authorities/<%= group.survivor.id %>"><%= group.survivor.canonical_name %></a>
+            (#<%= group.survivor.id %>, <%= group.survivor.member_count %> member<%= group.survivor.member_count === 1 ? '' : 's' %>);
+            merge <% group.merged.forEach(function(a, i) { %><%= i ? ', ' : '' %><a href="/admin/knowledge/authorities/<%= a.id %>"><%= a.canonical_name %></a> (#<%= a.id %>)<% }) %>
+          </li>
+        <% }) %>
+      </ul>
+    </section>
+  <% } %>
+
+  <% if (plan.samples.deletable.length) { %>
+    <section class="settings-section" aria-labelledby="repair-delete-heading">
+      <h2 id="repair-delete-heading">Unused authorities to delete</h2>
+      <ul>
+        <% plan.samples.deletable.forEach(function(a) { %>
+          <li><a href="/admin/knowledge/authorities/<%= a.id %>"><%= a.canonical_name %></a> (#<%= a.id %>, <%= a.authority_type %>)</li>
+        <% }) %>
+      </ul>
+    </section>
+  <% } %>
+
+  <% if (plan.samples.kept.length) { %>
+    <section class="settings-section" aria-labelledby="repair-kept-heading">
+      <h2 id="repair-kept-heading">Kept, could not confirm unused</h2>
+      <ul>
+        <% plan.samples.kept.forEach(function(a) { %>
+          <li><a href="/admin/knowledge/authorities/<%= a.id %>"><%= a.canonical_name %></a> (#<%= a.id %>): <%= a.reasons.join(', ') %></li>
+        <% }) %>
+      </ul>
+    </section>
+  <% } %>
+
+  <% if (plan.samples.rejectedWithoutReviewer.length) { %>
+    <section class="settings-section" aria-labelledby="repair-relabel-heading">
+      <h2 id="repair-relabel-heading">Automatic rejections to relabel</h2>
+      <ul>
+        <% plan.samples.rejectedWithoutReviewer.forEach(function(s) { %>
+          <li>Suggestion #<%= s.id %>: <%= s.entity_name %> &rarr; <%= s.authority_name %></li>
+        <% }) %>
+      </ul>
+    </section>
+  <% } %>
+
+  <% if (plan.samples.zeroLinks.length) { %>
+    <section class="settings-section" aria-labelledby="repair-zero-heading">
+      <h2 id="repair-zero-heading">Entities with an empty link</h2>
+      <ul>
+        <% plan.samples.zeroLinks.forEach(function(e) { %>
+          <li><a href="/admin/knowledge/entities/<%= e.id %>"><%= e.canonical_name %></a> (#<%= e.id %>)</li>
+        <% }) %>
+      </ul>
+    </section>
+  <% } %>
+
+  <%# Review R-01: no apply while a suggestion job is queued or running; the
+      in-flight state is a status chip, not a disabled button
+      (docs/ui-template-standards.md "Hide unavailable actions"). Review R-08:
+      the notice names the job, its last heartbeat and the force-fail on the
+      Jobs page, the way out for a job that is stuck in running. %>
+  <% if (plan.hasWork && typeof suggestionJobActive !== 'undefined' && suggestionJobActive) { %>
+    <% var blocking = typeof blockingJob !== 'undefined' ? blockingJob : null; %>
+    <div class="callout callout--info">
+      <span class="status-badge status-running">Suggestion job <%= blocking ? blocking.status : 'running' %></span>
+      <% if (blocking) { %>
+        The repair is unavailable until the authority suggestion job #<%= blocking.id %> finishes
+        (<%= blocking.stateText %>), because the job links entities to the authorities it read when it started.
+        <% if (blocking.status === 'running') { %>
+          If its heartbeat has stopped advancing, force-fail it on the <a href="/admin/jobs">Jobs page</a>, then apply the repair.
+        <% } else { %>
+          It starts when the worker is free; if it then stops progressing, force-fail it on the <a href="/admin/jobs">Jobs page</a>.
+        <% } %>
+      <% } else { %>
+        The repair is unavailable until the authority suggestion job finishes, because the job links entities to the authorities it read when it started.
+      <% } %>
+    </div>
+  <% } else if (plan.hasWork) { %>
+    <section class="workspace-danger" aria-labelledby="repair-danger-label">
+      <div>
+        <p class="workspace-danger-title" id="repair-danger-label">Danger zone</p>
+        <p class="workspace-danger-note">Merging and deleting authorities cannot be undone.</p>
+      </div>
+      <form method="POST" action="/admin/knowledge/authorities/repair" data-confirm-message="Apply the authority repair? Merges and deletions cannot be undone.">
+        <input type="hidden" name="_csrf" value="<%= csrfToken %>">
+        <button type="submit" class="btn-danger">Apply repair</button>
+      </form>
+    </section>
+  <% } else { %>
+    <div class="empty-state empty-state--padded-lg">
+      <h2>Nothing to repair</h2>
+      <p>No duplicate, unused or mislabelled authority data was found.</p>
+    </div>
+  <% } %>
+</div>
+
+<%- include('../partials/footer') %>

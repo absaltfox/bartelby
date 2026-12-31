@@ -58,6 +58,8 @@ describe('/admin/jobs renders authority_suggestion type', () => {
 
   it('renders a failed authority_suggestion row with subject, inline error, and Retry', async () => {
     const failedId = await db.authoritySuggestionJobsAsync.create({ collection_id: null });
+    // markFailed applies only to a running job (intent 261230 FR9.4).
+    await db.runAsync("UPDATE authority_suggestion_jobs SET status = 'running' WHERE id = ?", [failedId]);
     await db.authoritySuggestionJobsAsync.markFailed(failedId, 'Load model Xenova/all-MiniLM-L6-v2 — Protobuf parsing failed.');
 
     const res = await adminAgent.get('/admin/jobs?filter=failed&type=authority_suggestion').expect(200);

@@ -783,6 +783,81 @@ router.get('/backfill', requireAdmin, asyncHandler(async (req, res) => {
   });
 }));
 
+// GET /admin/knowledge/authorities/repair — dry-run preview of the authority
+// repair (intent 261230 FR10.1): counts and samples of each repair, nothing
+// written. Registered BEFORE router.get('/:id').
+router.get('/repair', requireAdmin, asyncHandler(async (req, res) => {
+  const { planRepair, describeBlockingJob } = require('../utils/authority-repair');
+  const plan = await planRepair();
+  const applied = req.query.applied === '1'
+    ? {
+      merged: parseInt(req.query.merged, 10) || 0,
+      deleted: parseInt(req.query.deleted, 10) || 0,
+      relabeled: parseInt(req.query.relabeled, 10) || 0,
+      cleared: parseInt(req.query.cleared, 10) || 0,
+      mergeErrors: parseInt(req.query.mergeErrors, 10) || 0
+    }
+    : null;
+  // Review R-01: the apply is unavailable while a suggestion job is queued or
+  // running; the preview says so and disables the button. Review R-08: the
+  // notice names the job, its last heartbeat and the force-fail on the Jobs
+  // page, so a stuck job does not block the repair with no way out.
+  const activeJob = await db.authoritySuggestionJobsAsync.getAnyPendingOrRunning();
+  res.render('admin/authority-repair', {
+    pageTitle: 'Authority Repair',
+    plan,
+    applied,
+    suggestionJobActive: !!activeJob,
+    blockingJob: activeJob ? describeBlockingJob(activeJob) : null,
+    errorMessage: req.query.error || null,
+    activeKnowledgePage: 'authority-backfill'
+  });
+}));
+
+// POST /admin/knowledge/authorities/repair — applies the repair (FR10.2-FR10.6).
+// Admin-only and CSRF-checked like every POST here; corpus mutations need an
+// explicit admin trigger (docs/development-principles.md). Synchronous: each
+// kind is a few bulk statements plus one merge per duplicate group, and a
+// second apply finishes an interrupted one.
+router.post('/repair', requireAdmin, express.urlencoded({ extended: false }), asyncHandler(async (req, res) => {
+  // Review R-01: a suggestion job reads its authority list once and then links
+  // to those ids, so merging or deleting authorities underneath it could leave
+  // a link to a removed authority. Refuse while any job is queued or running,
+  // as the suggestion-job triggers refuse a second job (FR10.1, NFR3;
+  // docs/development-principles.md "Guards must be symmetric"). Review R-07:
+  // applyRepair makes that check inside its lease, which in turn stops jobs
+  // being queued or claimed while it runs, and refuses while another apply
+  // holds the lease.
+  const { applyRepair, RepairUnavailableError } = require('../utils/authority-repair');
+  let result;
+  try {
+    result = await applyRepair({ userId: req.user ? req.user.id : null });
+  } catch (err) {
+    if (!(err instanceof RepairUnavailableError)) throw err;
+    return res.redirect(appendRedirectParams(knowledgePath('/authorities/repair'), {
+      error: err.message
+    }));
+  }
+  audit.log('admin.authority_repair_applied', {
+    ...audit.reqContext(req),
+    mergedGroups: result.mergeGroups,
+    mergedAuthorities: result.mergedAuthorities,
+    deletedAuthorities: result.deletedAuthorities,
+    keptAuthorities: result.keptAuthorities,
+    relabeledSuggestions: result.relabeledSuggestions,
+    clearedZeroLinks: result.clearedZeroLinks,
+    mergeErrors: result.mergeErrors
+  });
+  return res.redirect(appendRedirectParams(knowledgePath('/authorities/repair'), {
+    applied: 1,
+    merged: result.mergedAuthorities,
+    deleted: result.deletedAuthorities,
+    relabeled: result.relabeledSuggestions,
+    cleared: result.clearedZeroLinks,
+    mergeErrors: result.mergeErrors.length
+  }));
+}));
+
 // GET /admin/knowledge/authorities/merge — dedicated Merge Authority workflow
 // page. Landed here (per docs/ui-template-standards.md § Danger zone) so the
 // authority-detail danger zone can remain a single-button link matching the
@@ -1020,12 +1095,27 @@ router.post('/:id/merge', requireAdmin, express.urlencoded({ extended: false }),
   }
 }));
 
-// POST /admin/knowledge/authorities/suggestion-jobs — full-corpus authority suggestion run
+// POST /admin/knowledge/authorities/suggestion-jobs — full-corpus authority suggestion run.
+// Refuses while a full-corpus job is queued or running, the same guard as the
+// collection route below (intent 261230 FR5.2; docs/development-principles.md
+// "Guards must be symmetric"). hasPendingOrRunningForCollection(null) matches
+// `collection_id IS NULL`, the full-corpus scope.
 router.post('/suggestion-jobs', requireAdmin, express.urlencoded({ extended: false }), asyncHandler(async (req, res) => {
-  const jobId = await db.authoritySuggestionJobsAsync.create({
-    collection_id: null,
-    requested_by_user_id: req.user ? req.user.id : null
-  });
+  const alreadyQueued = await db.authoritySuggestionJobsAsync.hasPendingOrRunningForCollection(null);
+  if (alreadyQueued) {
+    return res.redirect(knowledgePath('/?error=' + encodeURIComponent('A full-corpus authority suggestion job is already running or queued.')));
+  }
+  let jobId;
+  try {
+    jobId = await db.authoritySuggestionJobsAsync.create({
+      collection_id: null,
+      requested_by_user_id: req.user ? req.user.id : null
+    });
+  } catch (err) {
+    // Review R-07: create() refuses while an authority repair holds its lease.
+    if (err.code !== db.authoritySuggestionJobsAsync.REPAIR_IN_PROGRESS_CODE) throw err;
+    return res.redirect(knowledgePath('/?error=' + encodeURIComponent(err.message)));
+  }
   return res.redirect(knowledgePath(`/?suggestionJobQueued=${jobId}`));
 }));
 
@@ -1039,10 +1129,17 @@ router.post('/suggestion-jobs/collection/:id', requireAdmin, express.urlencoded(
   if (alreadyQueued) {
     return res.redirect(knowledgePath('/authorities/backfill?error=' + encodeURIComponent('An authority suggestion job for this collection is already running or queued.')));
   }
-  const jobId = await db.authoritySuggestionJobsAsync.create({
-    collection_id: collectionId,
-    requested_by_user_id: req.user ? req.user.id : null
-  });
+  let jobId;
+  try {
+    jobId = await db.authoritySuggestionJobsAsync.create({
+      collection_id: collectionId,
+      requested_by_user_id: req.user ? req.user.id : null
+    });
+  } catch (err) {
+    // Review R-07: create() refuses while an authority repair holds its lease.
+    if (err.code !== db.authoritySuggestionJobsAsync.REPAIR_IN_PROGRESS_CODE) throw err;
+    return res.redirect(knowledgePath('/authorities/backfill?error=' + encodeURIComponent(err.message)));
+  }
   return res.redirect(knowledgePath(`/authorities/backfill?suggestionJobQueued=${jobId}`));
 }));
 

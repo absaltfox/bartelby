@@ -19,6 +19,12 @@ let db;
 let adminAgent;
 let csrf;
 
+// markFailed applies only to a running job (intent 261230 FR9.4), so
+// fixtures start the job the way the worker's claim does.
+async function markRunning(id) {
+  await db.runAsync("UPDATE authority_suggestion_jobs SET status = 'running' WHERE id = ?", [id]);
+}
+
 beforeAll(async () => {
   jest.resetModules();
   const { app: a, initApp } = require('../../server');
@@ -56,6 +62,7 @@ beforeAll(async () => {
 describe('admin-jobs authority_suggestion routes', () => {
   it('GET /api/authority-suggestion/:id returns the job with log', async () => {
     const id = await db.authoritySuggestionJobsAsync.create({ collection_id: null });
+    await markRunning(id);
     await db.authoritySuggestionJobsAsync.markFailed(id, 'Server restarted during processing');
 
     const res = await adminAgent.get(`/admin/jobs/api/authority-suggestion/${id}`).expect(200);
@@ -70,6 +77,7 @@ describe('admin-jobs authority_suggestion routes', () => {
 
   it('POST /api/authority-suggestion/:id/retry queues a new job and preserves the failed row', async () => {
     const failedId = await db.authoritySuggestionJobsAsync.create({ collection_id: null });
+    await markRunning(failedId);
     await db.authoritySuggestionJobsAsync.markFailed(failedId, 'boom');
 
     const res = await adminAgent
@@ -123,6 +131,7 @@ describe('admin-jobs authority_suggestion routes', () => {
 
   it('DELETE removes a failed authority_suggestion job; refuses active ones', async () => {
     const failedId = await db.authoritySuggestionJobsAsync.create({ collection_id: null });
+    await markRunning(failedId);
     await db.authoritySuggestionJobsAsync.markFailed(failedId, 'boom');
     await adminAgent
       .delete(`/admin/jobs/api/authority-suggestion/${failedId}`)

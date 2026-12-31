@@ -8,6 +8,12 @@ process.env.STORAGE_DRIVER = 'local';
 
 let db;
 
+// markDone/markFailed apply only to a running job (intent 261230 FR9.4), so
+// fixtures start the job the way the worker's claim does.
+async function markRunning(id) {
+  await db.runAsync("UPDATE authority_suggestion_jobs SET status = 'running' WHERE id = ?", [id]);
+}
+
 beforeAll(async () => {
   jest.resetModules();
   const server = require('../../server');
@@ -24,6 +30,7 @@ describe('authoritySuggestionJobsAsync.retry', () => {
       auto_approve_threshold: 0.9,
       requested_by_user_id: null
     });
+    await markRunning(failedId);
     await db.authoritySuggestionJobsAsync.markFailed(failedId, 'Protobuf parsing failed.');
 
     const result = await db.authoritySuggestionJobsAsync.retry(failedId);
@@ -51,6 +58,7 @@ describe('authoritySuggestionJobsAsync.retry', () => {
       allow_export: false, auto_group_pages: false, createdBy: null
     });
     const failedId = await db.authoritySuggestionJobsAsync.create({ collection_id: collectionId });
+    await markRunning(failedId);
     await db.authoritySuggestionJobsAsync.markFailed(failedId, 'boom');
 
     const first = await db.authoritySuggestionJobsAsync.retry(failedId);
@@ -99,6 +107,7 @@ describe('authoritySuggestionJobsAsync.forceFail', () => {
 
   it('does nothing to a done job and returns changes=0', async () => {
     const id = await db.authoritySuggestionJobsAsync.create({ collection_id: null });
+    await markRunning(id);
     await db.authoritySuggestionJobsAsync.markDone(id, {});
 
     const result = await db.authoritySuggestionJobsAsync.forceFail(id);

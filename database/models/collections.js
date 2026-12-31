@@ -390,6 +390,17 @@ const collectionsAsync = {
           INNER JOIN document_collections dc ON dc.document_id = ct.document_id
           WHERE dc.collection_id = c.id
         ) AS entity_count,
+        -- Entities the suggestion job could still link. Jobs no longer start
+        -- after extraction, so this shows which collections are waiting
+        -- (intent 261230 FR5.4).
+        (
+          SELECT COUNT(DISTINCT e.id)
+          FROM entities e
+          INNER JOIN citations ct ON ct.entity_id = e.id
+          INNER JOIN document_collections dc ON dc.document_id = ct.document_id
+          WHERE dc.collection_id = c.id
+            AND e.authority_id IS NULL
+        ) AS unlinked_entity_count,
         (
           SELECT COUNT(*)
           FROM authority_suggestion_jobs asj
