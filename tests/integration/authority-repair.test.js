@@ -406,4 +406,696 @@ describe('authority repair (FR10)', () => {
       expect(await leaseValue()).toBeFalsy();
     });
   });
+
+  // Production incident 2027-01-01 (deployment-log.md "Repair applied, then
+  // undone"): the merge grouped by normalizeForMatching, which strips
+  // honorifics, so it merged "Mrs. Ward", "Mrs Ward" and "Ward" into
+  // "Mr. Ward" (21 such groups). FR4.1a's honorific classes now split a
+  // normalized group that holds both a male and a female name: each class
+  // merges within itself, and names with no or a neutral honorific are left
+  // for a curator, because they could belong to either (FR10.2, FR4.1a, NFR3).
+  // Runs after the applies above, so only these fixtures have work to do.
+  describe('honorific classes split a duplicate group (FR10.2, FR4.1a)', () => {
+    const honorificIds = {};
+
+    async function authorityOf(entityId) {
+      return Number((await db.getAsync('SELECT authority_id FROM entities WHERE id = ?', [entityId])).authority_id);
+    }
+
+    beforeAll(async () => {
+      honorificIds.mrWard = await makeAuthority('Mr. Ward');
+      honorificIds.mrsWardDot = await makeAuthority('Mrs. Ward');
+      honorificIds.mrsWard = await makeAuthority('Mrs Ward');
+      honorificIds.ward = await makeAuthority('Ward');
+      honorificIds.mrWardMembers = [
+        await makeEntity('Mr. Ward', honorificIds.mrWard),
+        await makeEntity('Mr Ward', honorificIds.mrWard),
+        await makeEntity('Mr. Ward', honorificIds.mrWard)
+      ];
+      honorificIds.mrsWardDotMembers = [
+        await makeEntity('Mrs. Ward', honorificIds.mrsWardDot),
+        await makeEntity('Mrs. Ward', honorificIds.mrsWardDot)
+      ];
+      honorificIds.mrsWardMember = await makeEntity('Mrs Ward', honorificIds.mrsWard);
+      honorificIds.wardMember = await makeEntity('Ward', honorificIds.ward);
+
+      // No honorific on either side: the normalized-name merge is unchanged.
+      honorificIds.popeSpaced = await makeAuthority('A. D. Pope');
+      honorificIds.popeTight = await makeAuthority('A.D. Pope');
+      honorificIds.popeSpacedMembers = [
+        await makeEntity('A. D. Pope', honorificIds.popeSpaced),
+        await makeEntity('A. D. Pope', honorificIds.popeSpaced)
+      ];
+      honorificIds.popeTightMember = await makeEntity('A.D. Pope', honorificIds.popeTight);
+    });
+
+    it('the preview merges within each honorific class and counts the names left for a curator', async () => {
+      const { planRepair } = require('../../utils/authority-repair');
+      const plan = await planRepair();
+      const groups = plan.samples.mergeGroups.map((g) => ({
+        survivor: g.survivor.id,
+        merged: g.merged.map((a) => a.id)
+      }));
+      expect(groups).toEqual([
+        { survivor: honorificIds.mrsWardDot, merged: [honorificIds.mrsWard] },
+        { survivor: honorificIds.popeSpaced, merged: [honorificIds.popeTight] }
+      ]);
+      expect(plan.counts).toMatchObject({ mergeGroups: 2, mergedAuthorities: 2, splitGroups: 1, leftForCurator: 1 });
+
+      const split = plan.samples.splitGroups;
+      expect(split).toHaveLength(1);
+      expect(split[0].male.map((a) => a.id)).toEqual([honorificIds.mrWard]);
+      expect(split[0].female.map((a) => a.id)).toEqual([honorificIds.mrsWardDot, honorificIds.mrsWard]);
+      expect(split[0].leftForCurator.map((a) => a.id)).toEqual([honorificIds.ward]);
+
+      const res = await adminAgent.get(REPAIR_PATH).expect(200);
+      expect(res.text).toMatch(/split by honorific/i);
+      expect(res.text).toMatch(/left for a curator/i);
+      expect(res.text).toMatch(/Mr\. Ward/);
+      expect(res.text).toMatch(/Mrs Ward/);
+    });
+
+    it('the apply never merges a male and a female name, and leaves the un-titled name alone', async () => {
+      const spy = jest.spyOn(audit, 'log');
+      const res = await adminAgent.post(REPAIR_PATH).type('form').send({ _csrf: await freshToken(adminAgent) });
+      expect(res.headers.location).toMatch(/repair\?applied=1/);
+
+      const remaining = (await db.allAsync('SELECT id FROM authorities')).map((r) => Number(r.id));
+      // "Mr. Ward" stays alone with its own members.
+      expect(remaining).toContain(honorificIds.mrWard);
+      for (const id of honorificIds.mrWardMembers) expect(await authorityOf(id)).toBe(honorificIds.mrWard);
+      // "Mrs. Ward" and "Mrs Ward" merge with each other (FR3.3 survivor inside the class).
+      expect(remaining).toContain(honorificIds.mrsWardDot);
+      expect(remaining).not.toContain(honorificIds.mrsWard);
+      for (const id of [...honorificIds.mrsWardDotMembers, honorificIds.mrsWardMember]) {
+        expect(await authorityOf(id)).toBe(honorificIds.mrsWardDot);
+      }
+      // The un-titled "Ward" is merged into neither.
+      expect(remaining).toContain(honorificIds.ward);
+      expect(await authorityOf(honorificIds.wardMember)).toBe(honorificIds.ward);
+      // "A. D. Pope" and "A.D. Pope" still merge.
+      expect(remaining).not.toContain(honorificIds.popeTight);
+      expect(await authorityOf(honorificIds.popeTightMember)).toBe(honorificIds.popeSpaced);
+
+      const events = repairAuditCalls(spy);
+      expect(events).toHaveLength(1);
+      expect(events[0][1]).toMatchObject({ mergedAuthorities: 2 });
+    });
+
+    it('a second apply leaves the split names as they are (FR10.6)', async () => {
+      const before = await snapshot();
+      const res = await adminAgent.post(REPAIR_PATH).type('form').send({ _csrf: await freshToken(adminAgent) });
+      expect(res.headers.location).toMatch(/applied=1/);
+      expect(await snapshot()).toEqual(before);
+    });
+  });
+
+  // Review R-11: the split above fired only when a group held both a male and
+  // a female name, so {"Mrs. Ward", "Dr Ward", "Ward"} still merged "Dr Ward"
+  // and "Ward" into the female name, although either could be a man. Any
+  // gendered name in a group now leaves its untitled and neutral-titled names
+  // for a curator; only names of the same class merge. A group with no
+  // gendered name merges as before (FR10.2, FR4.1a, NFR3;
+  // docs/knowledge-graph-design.md "Authority repair").
+  describe('a gendered name keeps untitled and neutral names out of its merge (review R-11)', () => {
+    const r11 = {};
+
+    async function authorityOf(entityId) {
+      return Number((await db.getAsync('SELECT authority_id FROM entities WHERE id = ?', [entityId])).authority_id);
+    }
+
+    beforeAll(async () => {
+      r11.mrsQuillDot = await makeAuthority('Mrs. Quill');
+      r11.mrsQuill = await makeAuthority('Mrs Quill');
+      r11.drQuill = await makeAuthority('Dr Quill');
+      r11.quill = await makeAuthority('Quill');
+      r11.mrsQuillDotMembers = [
+        await makeEntity('Mrs. Quill', r11.mrsQuillDot),
+        await makeEntity('Mrs. Quill', r11.mrsQuillDot)
+      ];
+      r11.mrsQuillMember = await makeEntity('Mrs Quill', r11.mrsQuill);
+      r11.drQuillMember = await makeEntity('Dr Quill', r11.drQuill);
+      r11.quillMember = await makeEntity('Quill', r11.quill);
+
+      // No gendered name: neutral and untitled names merge as before.
+      r11.drPellowDot = await makeAuthority('Dr. Pellow');
+      r11.drPellow = await makeAuthority('Dr Pellow');
+      r11.drPellowDotMembers = [
+        await makeEntity('Dr. Pellow', r11.drPellowDot),
+        await makeEntity('Dr. Pellow', r11.drPellowDot)
+      ];
+      r11.drPellowMember = await makeEntity('Dr Pellow', r11.drPellow);
+    });
+
+    it('the preview merges only the same-class names and lists the neutral and untitled ones for a curator', async () => {
+      const { planRepair } = require('../../utils/authority-repair');
+      const plan = await planRepair();
+      const groups = plan.samples.mergeGroups.map((g) => ({
+        survivor: g.survivor.id,
+        merged: g.merged.map((a) => a.id)
+      }));
+      expect(groups).toEqual([
+        { survivor: r11.mrsQuillDot, merged: [r11.mrsQuill] },
+        { survivor: r11.drPellowDot, merged: [r11.drPellow] }
+      ]);
+
+      const quillSplit = plan.samples.splitGroups.find((g) => g.female.some((a) => a.id === r11.mrsQuillDot));
+      expect(quillSplit).toBeTruthy();
+      expect(quillSplit.male).toEqual([]);
+      expect(quillSplit.female.map((a) => a.id)).toEqual([r11.mrsQuillDot, r11.mrsQuill]);
+      expect(quillSplit.leftForCurator.map((a) => a.id)).toEqual([r11.drQuill, r11.quill]);
+
+      const res = await adminAgent.get(REPAIR_PATH).expect(200);
+      expect(res.text).toMatch(/Dr Quill/);
+      expect(res.text).toMatch(/left for a curator/i);
+    });
+
+    it('the apply leaves "Dr Quill" and "Quill" alone and still merges the neutral-only group', async () => {
+      const res = await adminAgent.post(REPAIR_PATH).type('form').send({ _csrf: await freshToken(adminAgent) });
+      expect(res.headers.location).toMatch(/repair\?applied=1/);
+
+      const remaining = (await db.allAsync('SELECT id FROM authorities')).map((r) => Number(r.id));
+      expect(remaining).not.toContain(r11.mrsQuill);
+      for (const id of [...r11.mrsQuillDotMembers, r11.mrsQuillMember]) {
+        expect(await authorityOf(id)).toBe(r11.mrsQuillDot);
+      }
+      expect(remaining).toContain(r11.drQuill);
+      expect(remaining).toContain(r11.quill);
+      expect(await authorityOf(r11.drQuillMember)).toBe(r11.drQuill);
+      expect(await authorityOf(r11.quillMember)).toBe(r11.quill);
+
+      expect(remaining).not.toContain(r11.drPellow);
+      expect(await authorityOf(r11.drPellowMember)).toBe(r11.drPellowDot);
+    });
+  });
+
+  // Review R-12: classifyHonorific read only the leading token, so "Mr. and
+  // Mrs. Ward" counted as male and "Ward, Mrs." as untitled. Review R-18
+  // narrowed the fix: a couple is ambiguous, left for a curator and never
+  // merged into any group, even one with no gendered name; an inverted name
+  // takes the class of its title after the comma, so "Tarrant, Mr." merges
+  // with "Mr. Tarrant" and "Tarrant, Mrs." stays apart from both. Under R-12
+  // and R-17 the three inverted names here were pinned as ambiguous; the
+  // expectations below changed on purpose (FR10.2, FR4.1a;
+  // docs/knowledge-graph-design.md "Authority repair").
+  describe('couple names are ambiguous, inverted names take their title (review R-12, R-18)', () => {
+    const r12 = {};
+
+    async function authorityOf(entityId) {
+      return Number((await db.getAsync('SELECT authority_id FROM entities WHERE id = ?', [entityId])).authority_id);
+    }
+
+    beforeAll(async () => {
+      // One normalized group ("tarrant"): the couple would otherwise join the
+      // male name; the inverted names split by their title.
+      r12.mrTarrant = await makeAuthority('Mr. Tarrant');
+      r12.mrTarrantMembers = [
+        await makeEntity('Mr. Tarrant', r12.mrTarrant),
+        await makeEntity('Mr. Tarrant', r12.mrTarrant)
+      ];
+      r12.coupleAmp = await makeAuthority('Mr & Mrs Tarrant');
+      r12.invertedMrs = await makeAuthority('Tarrant, Mrs.');
+      r12.invertedMr = await makeAuthority('Tarrant, Mr.');
+      r12.coupleAmpMember = await makeEntity('Mr & Mrs Tarrant', r12.coupleAmp);
+      r12.invertedMrsMember = await makeEntity('Tarrant, Mrs.', r12.invertedMrs);
+      r12.invertedMrMember = await makeEntity('Tarrant, Mr.', r12.invertedMr);
+
+      // A group of two couple names ("and tarrant"), both read as male today.
+      r12.coupleAnd = await makeAuthority('Mr. and Mrs. Tarrant');
+      r12.coupleAndBare = await makeAuthority('Mr and Mrs Tarrant');
+      r12.coupleAndMember = await makeEntity('Mr. and Mrs. Tarrant', r12.coupleAnd);
+      r12.coupleAndBareMember = await makeEntity('Mr and Mrs Tarrant', r12.coupleAndBare);
+
+      // A group ("voss") of an untitled name and an inverted female one: the
+      // untitled name is left for a curator (review R-11), so neither merges.
+      r12.voss = await makeAuthority('Voss');
+      r12.vossMembers = [await makeEntity('Voss', r12.voss), await makeEntity('Voss', r12.voss)];
+      r12.invertedVoss = await makeAuthority('Voss, Mrs.');
+      r12.invertedVossMember = await makeEntity('Voss, Mrs.', r12.invertedVoss);
+    });
+
+    function ambiguousIds(plan) {
+      return plan.samples.splitGroups.flatMap((g) => (g.ambiguous || []).map((a) => a.id)).sort((x, y) => x - y);
+    }
+
+    it('the preview merges no couple, lists the couples as ambiguous and merges the inverted male name by its title', async () => {
+      const { planRepair } = require('../../utils/authority-repair');
+      const plan = await planRepair();
+      const touched = new Set(plan.samples.mergeGroups.flatMap((g) => [g.survivor.id, ...g.merged.map((a) => a.id)]));
+      for (const id of [r12.coupleAmp, r12.invertedMrs, r12.coupleAnd, r12.coupleAndBare, r12.invertedVoss, r12.voss]) {
+        expect(touched.has(id)).toBe(false);
+      }
+      expect(plan.samples.mergeGroups).toContainEqual(expect.objectContaining({
+        survivor: expect.objectContaining({ id: r12.mrTarrant }),
+        merged: [expect.objectContaining({ id: r12.invertedMr })]
+      }));
+      expect(ambiguousIds(plan)).toEqual(
+        [r12.coupleAmp, r12.coupleAnd, r12.coupleAndBare].sort((x, y) => x - y)
+      );
+      expect(plan.counts.ambiguousNames).toBe(3);
+
+      const tarrantSplit = plan.samples.splitGroups.find((g) => g.ambiguous.some((a) => a.id === r12.coupleAmp));
+      expect(tarrantSplit.male.map((a) => a.id).sort((x, y) => x - y)).toEqual([r12.mrTarrant, r12.invertedMr].sort((x, y) => x - y));
+      expect(tarrantSplit.female.map((a) => a.id)).toEqual([r12.invertedMrs]);
+
+      const res = await adminAgent.get(REPAIR_PATH).expect(200);
+      expect(res.text).toMatch(/ambiguous/i);
+      expect(res.text).toContain('Mr &amp; Mrs Tarrant');
+      expect(res.text).toContain('Tarrant, Mrs.');
+      expect(res.text).toContain('Mr. and Mrs. Tarrant');
+    });
+
+    it('the apply leaves every couple on its own authority and merges only the inverted male name', async () => {
+      const res = await adminAgent.post(REPAIR_PATH).type('form').send({ _csrf: await freshToken(adminAgent) });
+      expect(res.headers.location).toMatch(/repair\?applied=1/);
+
+      for (const [authorityId, memberId] of [
+        [r12.coupleAmp, r12.coupleAmpMember],
+        [r12.invertedMrs, r12.invertedMrsMember],
+        [r12.coupleAnd, r12.coupleAndMember],
+        [r12.coupleAndBare, r12.coupleAndBareMember],
+        [r12.invertedVoss, r12.invertedVossMember]
+      ]) {
+        expect(await authorityOf(memberId)).toBe(authorityId);
+      }
+      expect(await authorityOf(r12.invertedMrMember)).toBe(r12.mrTarrant);
+      for (const id of r12.mrTarrantMembers) expect(await authorityOf(id)).toBe(r12.mrTarrant);
+      for (const id of r12.vossMembers) expect(await authorityOf(id)).toBe(r12.voss);
+    });
+  });
+
+  // Review R-16: the split leaves untitled, neutral and ambiguous names for a
+  // curator and only counted them, so an admin could not see which
+  // duplicates the repair did not resolve. The preview now lists them per
+  // split group, each with its authority id, member count and a link, with
+  // the total (capped at 500 rows on the page) (FR10.1, FR10.2;
+  // docs/knowledge-graph-design.md "Authority repair").
+  describe('the preview lists the curator work (review R-16)', () => {
+    const r16 = {};
+
+    beforeAll(async () => {
+      r16.mrsHollis = await makeAuthority('Mrs. Hollis');
+      r16.hollis = await makeAuthority('Hollis');
+      // Review R-18: this was the inverted "Hollis, Mr.", ambiguous under
+      // R-17; an inverted name now takes its title's class (male), so the
+      // ambiguous row is a couple instead, changed on purpose.
+      r16.coupleHollis = await makeAuthority('Mr & Mrs Hollis');
+      await makeEntity('Mrs. Hollis', r16.mrsHollis);
+      await makeEntity('Mrs. Hollis', r16.mrsHollis);
+      for (let i = 0; i < 3; i += 1) await makeEntity('Hollis', r16.hollis);
+      await makeEntity('Mr & Mrs Hollis', r16.coupleHollis);
+    });
+
+    function curatorRows(plan) {
+      return plan.curatorWork.groups.flatMap((g) => g.names.map((n) => ({ ...n, group: g })));
+    }
+
+    it('planRepair returns every name left for a curator, per split group, with member counts and the total', async () => {
+      const { planRepair } = require('../../utils/authority-repair');
+      const plan = await planRepair();
+
+      expect(plan.curatorWork.total).toBe(plan.counts.leftForCurator);
+      expect(plan.curatorWork.shown).toBe(plan.curatorWork.total);
+      expect(plan.curatorWork.truncated).toBe(false);
+
+      const hollisGroup = plan.curatorWork.groups.find((g) => g.names.some((n) => n.id === r16.hollis));
+      expect(hollisGroup).toBeTruthy();
+      expect(hollisGroup.authorityType).toBe('person');
+      expect(hollisGroup.gendered.map((a) => a.id)).toEqual([r16.mrsHollis]);
+      expect(hollisGroup.names).toEqual([
+        expect.objectContaining({ id: r16.hollis, canonical_name: 'Hollis', member_count: 3, reason: 'untitled_or_neutral' }),
+        expect.objectContaining({ id: r16.coupleHollis, canonical_name: 'Mr & Mrs Hollis', member_count: 1, reason: 'ambiguous' })
+      ]);
+
+      // Not only samples: every split group's curator names are listed.
+      const listed = curatorRows(plan).map((r) => r.id);
+      expect(new Set(listed).size).toBe(listed.length);
+      expect(listed).toHaveLength(plan.counts.leftForCurator);
+      expect(plan.counts.leftForCurator).toBeGreaterThan(2);
+    });
+
+    it('caps the list and reports the total when there are more names than the cap', async () => {
+      const { planRepair } = require('../../utils/authority-repair');
+      const plan = await planRepair({ curatorWorkLimit: 2 });
+      expect(plan.curatorWork.shown).toBe(2);
+      expect(curatorRows(plan)).toHaveLength(2);
+      expect(plan.curatorWork.total).toBe(plan.counts.leftForCurator);
+      expect(plan.curatorWork.truncated).toBe(true);
+    });
+
+    it('the preview page renders the "Left for a curator" section with links, member counts and the total', async () => {
+      const { planRepair } = require('../../utils/authority-repair');
+      const plan = await planRepair();
+      const res = await adminAgent.get(REPAIR_PATH).expect(200);
+      expect(res.text).toMatch(/<h2 id="repair-curator-heading">Left for a curator<\/h2>/);
+      expect(res.text).toMatch(new RegExp(`${plan.curatorWork.total} names? left for a curator`, 'i'));
+      expect(res.text).toMatch(new RegExp(
+        `<a href="/admin/knowledge/authorities/${r16.hollis}">Hollis</a> \\(#${r16.hollis}, 3 members\\)`
+      ));
+      expect(res.text).toMatch(new RegExp(
+        `<a href="/admin/knowledge/authorities/${r16.coupleHollis}">Mr &amp; Mrs Hollis</a> \\(#${r16.coupleHollis}, 1 member, ambiguous\\)`
+      ));
+    });
+  });
+
+  // Review R-19: the curator list gave no sign that two names left for a
+  // curator are the same name written the same way (case and punctuation
+  // aside), so harmless duplicates swelled it. Such names are now marked
+  // "exact duplicate", listed next to each other, and counted (FR10.1;
+  // docs/knowledge-graph-design.md "Authority repair").
+  describe('the curator list marks exact duplicates (review R-19)', () => {
+    const r19 = {};
+
+    beforeAll(async () => {
+      // One normalized group ("brackley"), created in interleaved id order so
+      // the grouping is visible: two untitled "Brackley" names, a neutral
+      // "Dr. Brackley" that duplicates nothing, and two identical couples.
+      r19.mrsBrackley = await makeAuthority('Mrs. Brackley');
+      r19.bare = await makeAuthority('Brackley');
+      r19.dr = await makeAuthority('Dr. Brackley');
+      r19.coupleOne = await makeAuthority('Mr & Mrs Brackley');
+      r19.bareDot = await makeAuthority('Brackley.');
+      r19.coupleTwo = await makeAuthority('Mr & Mrs Brackley');
+      for (const id of [r19.mrsBrackley, r19.bare, r19.dr, r19.coupleOne, r19.bareDot, r19.coupleTwo]) {
+        await makeEntity('Brackley member', id);
+      }
+    });
+
+    function brackleyGroup(plan) {
+      return plan.curatorWork.groups.find((g) => g.names.some((n) => n.id === r19.bare));
+    }
+
+    it('planRepair marks exact duplicates, lists each set together and counts them', async () => {
+      const { planRepair } = require('../../utils/authority-repair');
+      const plan = await planRepair();
+      const group = brackleyGroup(plan);
+      expect(group).toBeTruthy();
+      expect(group.names.map((n) => [n.id, n.exactDuplicate])).toEqual([
+        [r19.bare, true],
+        [r19.bareDot, true],
+        [r19.dr, false],
+        [r19.coupleOne, true],
+        [r19.coupleTwo, true]
+      ]);
+      expect(group.exactDuplicates).toBe(4);
+
+      const flagged = plan.curatorWork.groups.reduce((n, g) => n + g.names.filter((x) => x.exactDuplicate).length, 0);
+      expect(plan.curatorWork.truncated).toBe(false);
+      expect(plan.curatorWork.exactDuplicates).toBe(flagged);
+      expect(plan.curatorWork.exactDuplicates).toBeGreaterThanOrEqual(4);
+    });
+
+    it('the preview page shows the marker and the count', async () => {
+      const { planRepair } = require('../../utils/authority-repair');
+      const plan = await planRepair();
+      const res = await adminAgent.get(REPAIR_PATH).expect(200);
+      expect(res.text).toMatch(new RegExp(`${plan.curatorWork.exactDuplicates} of them (is an exact duplicate|are exact duplicates)`));
+      expect(res.text).toMatch(new RegExp(
+        `<a href="/admin/knowledge/authorities/${r19.bare}">Brackley</a> \\(#${r19.bare}, 1 member, exact duplicate\\)`
+      ));
+      expect(res.text).toMatch(new RegExp(
+        `<a href="/admin/knowledge/authorities/${r19.coupleTwo}">Mr &amp; Mrs Brackley</a> \\(#${r19.coupleTwo}, 1 member, ambiguous, exact duplicate\\)`
+      ));
+      expect(res.text).toMatch(new RegExp(
+        `<a href="/admin/knowledge/authorities/${r19.dr}">Dr\\. Brackley</a> \\(#${r19.dr}, 1 member\\)`
+      ));
+    });
+  });
+
+  // Production incident 2027-01-01: the delete step failed on a Turso
+  // `SERVER_ERROR: Server returned HTTP status 429` after 68 s and the request
+  // returned a 500, rolling back the delete and relabel steps. The repair now
+  // retries transient errors with the worker's backoff (1s, 2s, 4s, 8s;
+  // FR9.1), one transaction per merge group and per chunk of 200 deletes or
+  // relabels, renewing its lease between them (FR10.1, FR10.6; review R-10).
+  describe('transient database errors (FR10.6, FR9.1)', () => {
+    const RETRY_DELAYS = [1000, 2000, 4000, 8000];
+    let seq = 0;
+
+    function turso429() {
+      return Object.assign(new Error('SERVER_ERROR: Server returned HTTP status 429'), {
+        name: 'LibsqlError', code: 'SERVER_ERROR'
+      });
+    }
+
+    // Runs the retry backoff without the real wait and records each delay.
+    // Review R-15: spies on the `sleep` export withTransientRetry calls, so
+    // only the backoff sleeps are recorded; the earlier spy on global
+    // setTimeout matched any 1, 2, 4 or 8 s timer in the process.
+    function recordRetryDelays() {
+      const delays = [];
+      const runtime = require('../../utils/worker-runtime');
+      jest.spyOn(runtime, 'sleep').mockImplementation(async (ms) => {
+        delays.push(ms);
+      });
+      return delays;
+    }
+
+    // Review R-15: an unrelated 1000 ms timer alive during the apply (as
+    // sql.js, session or rate-limit timers can be) must not count as a retry
+    // backoff. Started inside the retry tests so they prove it; the caller
+    // clears it.
+    function startUnrelatedTimer() {
+      return setTimeout(() => {}, 1000);
+    }
+
+    // Fails the statements whose SQL matches, as Turso does under load.
+    function failStatements(pattern, shouldFail) {
+      const realRun = db.runAsync;
+      let matched = 0;
+      return jest.spyOn(db, 'runAsync').mockImplementation(async (sql, params) => {
+        if (pattern.test(sql)) {
+          matched += 1;
+          if (shouldFail(matched)) throw turso429();
+        }
+        return realRun.call(db, sql, params);
+      });
+    }
+
+    // One duplicate group, one unused authority and `rejectedCount`
+    // reviewer-less rejections: work for every kind the apply chunks.
+    async function seedWork({ rejectedCount = 1 } = {}) {
+      seq += 1;
+      const tag = ['Alder', 'Birch', 'Cedar', 'Damson', 'Elder', 'Fennel', 'Gorse', 'Hazel'][seq - 1];
+      const work = {};
+      work.keep = await makeAuthority(`Nora ${tag}ton`);
+      work.dup = await makeAuthority(`Nora ${tag}ton.`);
+      work.keepMembers = [await makeEntity(`Nora ${tag}ton`, work.keep), await makeEntity(`N. ${tag}ton`, work.keep)];
+      work.dupMember = await makeEntity(`Nora ${tag}ton.`, work.dup);
+      work.unused = await makeAuthority(`Unused ${tag} Orphan`);
+      work.rejected = [];
+      await db.withTransactionAsync(async () => {
+        for (let i = 0; i < rejectedCount; i += 1) {
+          const entityId = Number((await db.runAsync(
+            "INSERT INTO entities (entity_type, canonical_name) VALUES ('person', ?)", [`Churn ${tag} ${i}`]
+          )).lastInsertRowid);
+          work.rejected.push(await insertSuggestion(entityId, work.keep, 'rejected'));
+        }
+      });
+      return work;
+    }
+
+    async function expectRepaired(work, { relabeled = work.rejected.length } = {}) {
+      const remaining = (await db.allAsync('SELECT id FROM authorities')).map((r) => Number(r.id));
+      expect(remaining).toContain(work.keep);
+      expect(remaining).not.toContain(work.dup);
+      expect(remaining).not.toContain(work.unused);
+      expect(Number((await db.getAsync('SELECT authority_id FROM entities WHERE id = ?', [work.dupMember])).authority_id)).toBe(work.keep);
+      const superseded = await db.getAsync(
+        `SELECT COUNT(*) AS n FROM authority_link_suggestions WHERE status = 'superseded' AND id IN (${work.rejected.map(() => '?').join(', ')})`,
+        work.rejected
+      );
+      expect(Number(superseded.n)).toBe(relabeled);
+    }
+
+    async function leaseValue() {
+      const row = await db.getAsync("SELECT value FROM settings WHERE key = 'authority_repair_lease'");
+      return row ? row.value : null;
+    }
+
+    describe.each([
+      ['a merge group', () => {
+        const curationActions = require('../../utils/knowledge-curation-actions');
+        jest.spyOn(curationActions, 'mergeAuthorities').mockRejectedValueOnce(turso429());
+      }],
+      ['a delete chunk', () => failStatements(/DELETE FROM authorities/, (n) => n === 1)],
+      ['a relabel chunk', () => failStatements(/SET status = 'superseded'/, (n) => n === 1)]
+    ])('a 429 on the first attempt of %s', (_label, inject) => {
+      it('is retried after 1 s and the apply completes', async () => {
+        const work = await seedWork();
+        const delays = recordRetryDelays();
+        const unrelated = startUnrelatedTimer();
+        inject();
+        let res;
+        try {
+          res = await adminAgent.post(REPAIR_PATH).type('form').send({ _csrf: await freshToken(adminAgent) });
+        } finally {
+          clearTimeout(unrelated);
+        }
+        expect(res.headers.location).toMatch(/repair\?applied=1/);
+        expect(delays).toEqual([1000]);
+        await expectRepaired(work);
+        expect(await leaseValue()).toBeFalsy();
+      });
+    });
+
+    it('a persistent 429 stops the apply, keeps what committed and releases the lease; a second apply finishes the rest', async () => {
+      // 201 rejections make two relabel chunks (200 + 1); the second always fails.
+      const work = await seedWork({ rejectedCount: 201 });
+      const delays = recordRetryDelays();
+      const unrelated = startUnrelatedTimer();
+      const renew = jest.spyOn(db.authoritySuggestionJobsAsync, 'renewRepairLease');
+      failStatements(/SET status = 'superseded'/, (n) => n > 1);
+
+      try {
+        await adminAgent.post(REPAIR_PATH).type('form').send({ _csrf: await freshToken(adminAgent) });
+      } finally {
+        clearTimeout(unrelated);
+      }
+
+      // Five attempts on the failing chunk, with the full backoff between them.
+      expect(delays).toEqual(RETRY_DELAYS);
+      // The merge, the delete and the first relabel chunk committed.
+      await expectRepaired(work, { relabeled: 200 });
+      // Renewed between units: merge -> delete -> relabel chunk 1 -> chunk 2.
+      expect(renew.mock.calls.length).toBeGreaterThanOrEqual(3);
+      expect(await leaseValue()).toBeFalsy();
+
+      jest.restoreAllMocks();
+      const res = await adminAgent.post(REPAIR_PATH).type('form').send({ _csrf: await freshToken(adminAgent) });
+      expect(res.headers.location).toMatch(/repair\?applied=1/);
+      await expectRepaired(work);
+    });
+
+    // Incident 2027-01-01: the failed apply showed the admin a bare 500 while
+    // the merges it had committed stayed. A failed apply now returns to the
+    // preview saying what happened, logs the error and audits the partial
+    // counts (FR10.1; docs/ui-template-standards.md).
+    it('a failed apply redirects to the preview explaining it stopped partway, logs the error and audits the partial counts', async () => {
+      await seedWork({ rejectedCount: 201 });
+      recordRetryDelays();
+      failStatements(/SET status = 'superseded'/, (n) => n > 1);
+      const logger = require('../../utils/logger');
+      const errorLog = jest.spyOn(logger, 'error');
+      const auditSpy = jest.spyOn(audit, 'log');
+
+      const res = await adminAgent.post(REPAIR_PATH).type('form').send({ _csrf: await freshToken(adminAgent) });
+
+      expect(res.status).toBe(302);
+      expect(res.headers.location).toMatch(/\/admin\/knowledge\/authorities\/repair\?/);
+      expect(res.headers.location).not.toMatch(/applied=1/);
+      const message = redirectError(res);
+      expect(message).toMatch(/stopped partway/i);
+      expect(message).toMatch(/what finished is kept/i);
+      expect(message).toMatch(/apply the repair again to finish the rest/i);
+
+      expect(errorLog).toHaveBeenCalledWith(
+        'authority-repair',
+        expect.stringMatching(/stopped partway/i),
+        expect.objectContaining({ error: expect.stringMatching(/429/) })
+      );
+
+      const events = repairAuditCalls(auditSpy);
+      expect(events).toHaveLength(1);
+      expect(events[0][1]).toMatchObject({
+        completed: false,
+        mergedAuthorities: 1,
+        deletedAuthorities: 1,
+        relabeledSuggestions: 200
+      });
+
+      // The preview shows the message.
+      jest.restoreAllMocks();
+      const preview = await adminAgent.get(res.headers.location).expect(200);
+      expect(preview.text).toMatch(/stopped partway/i);
+
+      // Finish the rest so later tests start clean.
+      await adminAgent.post(REPAIR_PATH).type('form').send({ _csrf: await freshToken(adminAgent) });
+    });
+
+    // Review R-13: every stop read "stopped partway because of a database
+    // error", although a lost lease is not a database error (it means jobs may
+    // have been allowed to run) and a failed plan changed nothing; the message
+    // also left out the groups that could not be merged. Each stop now says
+    // what happened, and the audit event carries `completed: false` and a
+    // `reason` (FR10.1; docs/background-jobs.md "The repair's retry and
+    // chunking").
+    describe('stop reasons (review R-13)', () => {
+      it('a lost lease stops the apply with its own message and reason `lease_lost`', async () => {
+        const work = await seedWork();
+        jest.spyOn(db.authoritySuggestionJobsAsync, 'renewRepairLease').mockResolvedValueOnce(null);
+        const auditSpy = jest.spyOn(audit, 'log');
+
+        const res = await adminAgent.post(REPAIR_PATH).type('form').send({ _csrf: await freshToken(adminAgent) });
+
+        expect(res.headers.location).not.toMatch(/applied=1/);
+        const message = redirectError(res);
+        expect(message).toMatch(/lost its lock/i);
+        expect(message).toMatch(/suggestion job may have started/i);
+        expect(message).toContain('/admin/jobs');
+        expect(message).toMatch(/apply the repair again when no suggestion job is running/i);
+        expect(message).not.toMatch(/database error/i);
+
+        const events = repairAuditCalls(auditSpy);
+        expect(events).toHaveLength(1);
+        expect(events[0][1]).toMatchObject({ completed: false, reason: 'lease_lost', mergedAuthorities: 1 });
+
+        // The merge before the lost lease stays; applying again finishes the rest.
+        jest.restoreAllMocks();
+        const again = await adminAgent.post(REPAIR_PATH).type('form').send({ _csrf: await freshToken(adminAgent) });
+        expect(again.headers.location).toMatch(/applied=1/);
+        await expectRepaired(work);
+      });
+
+      it('a database error after a merge error names the groups that could not be merged, with reason `database_error`', async () => {
+        const work = await seedWork();
+        recordRetryDelays();
+        const curationActions = require('../../utils/knowledge-curation-actions');
+        jest.spyOn(curationActions, 'mergeAuthorities').mockResolvedValueOnce({ ok: false, error: 'merge refused' });
+        failStatements(/SET status = 'superseded'/, () => true);
+        const auditSpy = jest.spyOn(audit, 'log');
+
+        const res = await adminAgent.post(REPAIR_PATH).type('form').send({ _csrf: await freshToken(adminAgent) });
+
+        const message = redirectError(res);
+        expect(message).toMatch(/stopped partway because of a database error/i);
+        expect(message).toMatch(/1 duplicate group could not be merged/i);
+        expect(message).toMatch(/apply the repair again to finish the rest/i);
+
+        const events = repairAuditCalls(auditSpy);
+        expect(events).toHaveLength(1);
+        expect(events[0][1]).toMatchObject({ completed: false, reason: 'database_error', mergedAuthorities: 0 });
+        expect(events[0][1].mergeErrors).toHaveLength(1);
+
+        jest.restoreAllMocks();
+        await adminAgent.post(REPAIR_PATH).type('form').send({ _csrf: await freshToken(adminAgent) });
+        await expectRepaired(work);
+      });
+
+      it('a failed plan changes nothing, says so, and audits reason `plan_failed`', async () => {
+        const realAll = db.allAsync;
+        jest.spyOn(db, 'allAsync').mockImplementation(async (sql, params) => {
+          if (/AS member_count/.test(sql)) throw new Error('plan query exploded');
+          return realAll.call(db, sql, params);
+        });
+        const before = await snapshot();
+        const auditSpy = jest.spyOn(audit, 'log');
+
+        const res = await adminAgent.post(REPAIR_PATH).type('form').send({ _csrf: await freshToken(adminAgent) });
+
+        expect(res.status).toBe(302);
+        const message = redirectError(res);
+        expect(message).toMatch(/could not plan/i);
+        expect(message).toMatch(/nothing was changed/i);
+        expect(message).not.toMatch(/stopped partway/i);
+        expect(await snapshot()).toEqual(before);
+
+        const events = repairAuditCalls(auditSpy);
+        expect(events).toHaveLength(1);
+        expect(events[0][1]).toMatchObject({
+          completed: false, reason: 'plan_failed', mergedAuthorities: 0, deletedAuthorities: 0
+        });
+      });
+    });
+  });
 });

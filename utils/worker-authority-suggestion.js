@@ -29,13 +29,17 @@ const {
   normalizedAuthorityKey,
   pickSurvivor
 } = require('./authority-clustering');
-const { isTransientError, sleep } = require('./worker-runtime');
+const runtime = require('./worker-runtime');
 
 let isBusy = false;
 
-// FR9.1: up to 5 attempts per write with 1s, 2s, 4s, 8s backoff; the cap
-// matches the IIIF sync's five transient requeues (utils/worker-iiif.js).
-const TRANSIENT_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000];
+// FR9.1: up to 5 attempts per write with 1s, 2s, 4s, 8s backoff. The helper
+// lives in utils/worker-runtime.js, shared with the authority repair
+// (incident 2027-01-01).
+const { TRANSIENT_RETRY_DELAYS_MS } = runtime;
+function withTransientRetry(fn) {
+  return runtime.withTransientRetry(fn, { label: 'authority-suggestion-worker' });
+}
 // FR9.2: progress and heartbeat every 25 clusters and at the end.
 const PROGRESS_EVERY_CLUSTERS = 25;
 // FR9.2, FR9.4: and every 100 suggest-only pairs, so a long suggest-only
@@ -66,18 +70,6 @@ class JobNoLongerRunningError extends Error {
   constructor(jobId) {
     super(`Job #${jobId} is no longer running.`);
     this.name = 'JobNoLongerRunningError';
-  }
-}
-
-async function withTransientRetry(fn) {
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      return await fn();
-    } catch (err) {
-      if (attempt > TRANSIENT_RETRY_DELAYS_MS.length || !isTransientError(err)) throw err;
-      console.warn(`[authority-suggestion-worker] transient error (attempt ${attempt}), retrying: ${err.message}`);
-      await sleep(TRANSIENT_RETRY_DELAYS_MS[attempt - 1]);
-    }
   }
 }
 

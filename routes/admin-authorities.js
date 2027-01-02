@@ -7,6 +7,8 @@ const { requireCurate, requireCurateAll } = require('../middleware/curator-permi
 const db = require('../database/db');
 const { asyncHandler } = require('../utils/async-handler');
 const audit = require('../utils/audit-log');
+const logger = require('../utils/logger');
+const { describeError } = require('../utils/error-detail');
 const { flashesFromQuery } = require('../utils/flash-from-query');
 const curationActions = require('../utils/knowledge-curation-actions');
 
@@ -816,9 +818,9 @@ router.get('/repair', requireAdmin, asyncHandler(async (req, res) => {
 
 // POST /admin/knowledge/authorities/repair — applies the repair (FR10.2-FR10.6).
 // Admin-only and CSRF-checked like every POST here; corpus mutations need an
-// explicit admin trigger (docs/development-principles.md). Synchronous: each
-// kind is a few bulk statements plus one merge per duplicate group, and a
-// second apply finishes an interrupted one.
+// explicit admin trigger (docs/development-principles.md). Synchronous: one
+// transaction per merge group and per chunk of 200 deletes or relabels, each
+// retried on transient errors, and a second apply finishes an interrupted one.
 router.post('/repair', requireAdmin, express.urlencoded({ extended: false }), asyncHandler(async (req, res) => {
   // Review R-01: a suggestion job reads its authority list once and then links
   // to those ids, so merging or deleting authorities underneath it could leave
@@ -828,18 +830,58 @@ router.post('/repair', requireAdmin, express.urlencoded({ extended: false }), as
   // applyRepair makes that check inside its lease, which in turn stops jobs
   // being queued or claimed while it runs, and refuses while another apply
   // holds the lease.
-  const { applyRepair, RepairUnavailableError } = require('../utils/authority-repair');
+  const {
+    applyRepair, describeStoppedRepair, RepairUnavailableError, RepairStoppedError
+  } = require('../utils/authority-repair');
   let result;
   try {
     result = await applyRepair({ userId: req.user ? req.user.id : null });
   } catch (err) {
-    if (!(err instanceof RepairUnavailableError)) throw err;
+    if (err instanceof RepairUnavailableError) {
+      return res.redirect(appendRedirectParams(knowledgePath('/authorities/repair'), {
+        error: err.message
+      }));
+    }
+    if (!(err instanceof RepairStoppedError)) throw err;
+    // Incident 2027-01-01: an apply that failed after its retries returned a
+    // bare 500 although the merges before the failure had committed. It now
+    // logs the error, audits what committed, and returns to the preview
+    // saying it stopped partway and that applying again finishes the rest
+    // (FR10.1, FR10.6; docs/background-jobs.md "The repair's retry and
+    // chunking"). Review R-13: the stop's `reason` (lease_lost,
+    // database_error or plan_failed) picks the message and is audited, so a
+    // lost lease is not reported as a database error, and the message names
+    // any groups that could not be merged.
+    const partial = err.result;
+    void logger.error('authority-repair', 'The authority repair stopped partway.', {
+      reason: err.reason,
+      error: describeError(err.cause),
+      mergedAuthorities: partial.mergedAuthorities,
+      deletedAuthorities: partial.deletedAuthorities,
+      relabeledSuggestions: partial.relabeledSuggestions,
+      clearedZeroLinks: partial.clearedZeroLinks,
+      mergeErrors: partial.mergeErrors
+    });
+    audit.log('admin.authority_repair_applied', {
+      ...audit.reqContext(req),
+      completed: false,
+      reason: err.reason,
+      error: err.cause && err.cause.message ? err.cause.message : String(err.cause),
+      mergedGroups: partial.mergeGroups,
+      mergedAuthorities: partial.mergedAuthorities,
+      deletedAuthorities: partial.deletedAuthorities,
+      keptAuthorities: partial.keptAuthorities,
+      relabeledSuggestions: partial.relabeledSuggestions,
+      clearedZeroLinks: partial.clearedZeroLinks,
+      mergeErrors: partial.mergeErrors
+    });
     return res.redirect(appendRedirectParams(knowledgePath('/authorities/repair'), {
-      error: err.message
+      error: describeStoppedRepair(partial, err.reason)
     }));
   }
   audit.log('admin.authority_repair_applied', {
     ...audit.reqContext(req),
+    completed: true,
     mergedGroups: result.mergeGroups,
     mergedAuthorities: result.mergedAuthorities,
     deletedAuthorities: result.deletedAuthorities,

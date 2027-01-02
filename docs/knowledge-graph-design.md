@@ -168,12 +168,31 @@ was relinked once per pair and ended wherever the last pair put it. Now:
    a suggest-only pair with no authority produces nothing and is counted.
 
 **Compatible names (auto-approval, intent 261230):** two names are
-compatible when they have no honorific mismatch and, unless they are an exact
-normalized match, each has at least two significant tokens and (places only)
-neither is the other plus a qualifier. The leading honorific of each raw name
-is male (`mr`, `master`, `sir`), female (`mrs`, `miss`, `ms`, `madam`,
-`madame`, `mme`, `mlle`, `lady`) or neutral (any other honorific
-`normalizeForMatching` strips); male against female is a mismatch. A
+compatible when neither is ambiguous, they have no honorific mismatch and,
+unless they are an exact normalized match, each has at least two significant
+tokens and (places only) neither is the other plus a qualifier. One
+classifier, `classifyHonorific` in `utils/authority-clustering.js`, serves
+both the suggestion job and the authority repair (review R-17), so the job
+never links a name the repair would leave for a curator. A name's titles are
+the honorifics that start it or start a comma-separated part of it, so an
+inverted name is read by the title after its comma: "Ward, Mrs." is female,
+"Ward, Mr." and "Smith, Sir John" are male, "Jane Doe, Dr." and "Smith, John,
+Rev." are neutral. An honorific elsewhere, without a comma before it ("Ward
+Mrs"), is not a title. Each title is male (`mr`, `master`, `sir`), female
+(`mrs`, `miss`, `ms`, `madam`, `madame`, `mme`, `mlle`, `lady`) or neutral
+(any other honorific `normalizeForMatching` strips). Several titles that do
+not conflict take the gendered one when there is one ("Sir John Ward, Esq."
+is male), else neutral ("Rev. Dr. John Smith"); male against female is a
+mismatch. Only a couple is `ambiguous` (review R-18 narrowed the rule, which
+had also caught titled names such as "Rev. Dr. John Smith"): "and" or "&"
+next to an honorific ("Mr. and Mrs. Ward", "Mr & Mrs Ward", "Dr. and Mrs.
+Smith"), or titles holding both a male and a female honorific ("Mrs. Ward,
+Mr."). Two identical titled names that are not couples ("Rev. Dr. John
+Smith" twice) are an exact match and link like any other.
+An ambiguous name is compatible with no name, not even an identical one, so a
+pair that includes one is never auto-linked through either the exact or the
+embedding path; it becomes a pending suggestion where its partner has an
+authority, and is otherwise counted as a dropped suggest-only pair. A
 significant token has two or more letters and is not a pipeline stopword, so
 an initial is not one. The honorific check also stops exact-match pairs,
 because `normalizeForMatching` strips honorifics.
@@ -182,6 +201,9 @@ because `normalizeForMatching` strips honorifics.
 |---|---|---|---|---|---|
 | person | Mr Fisk | Mrs Fisk | yes | no | male vs female honorific |
 | person | Mr. Jessop | Jessop | yes | yes | exact match, no honorific mismatch |
+| person | Mr & Mrs Jessop | Jessop | yes | no | "Mr & Mrs Jessop" is ambiguous (a couple) |
+| person | Jessop, Mrs. | Mr Jessop | yes | no | "Jessop, Mrs." is female (inverted) against male |
+| person | Rev. Dr. John Jessop | Rev. Dr. John Jessop | yes | yes | neutral titles, not a couple |
 | person | Royal Fisk | Royal M. Fisk | no | yes | two significant tokens each |
 | person | Fisk | Royal Fisk | no | no | "Fisk" has one significant token |
 | person | R. Fisk | Royal Fisk | no | no | "R. Fisk" has one significant token |
@@ -204,7 +226,8 @@ previews, and `POST` (admin-only, CSRF-checked, audited as
 `admin.authority_repair_applied`) applies, four idempotent repairs of the
 damage the old job left (`utils/authority-repair.js`): merge authorities of
 the same type and normalized name into the survivor through the authority merge
-path, writing one `entity_changes` row per moved entity (`field`
+path, never across a male and a female honorific (below), writing one
+`entity_changes` row per moved entity (`field`
 `authority_id`, old and new ids, the applying admin, and a note naming the
 repair and the merged authority), because the merge path itself moves members
 by a bulk update and records nothing per entity; delete an authority only when no entity links to it, no suggestion of
@@ -214,8 +237,10 @@ unused"; the only references to `authorities(id)` are
 `entities.authority_id` and `authority_link_suggestions.suggested_authority_id`,
 and any other referencing table found at run time stops every delete);
 relabel reviewer-less `rejected` suggestions as `superseded`; and clear
-`authority_id = 0` to NULL. Each kind runs in its own transaction (each merge
-group in its own), so applying again finishes an interrupted apply and
+`authority_id = 0` to NULL. Each merge group, and each chunk of 200 deletes
+or relabels, is its own transaction, retried on transient database errors
+(details in [docs/background-jobs.md](./background-jobs.md) "The repair's
+retry and chunking"), so applying again finishes an interrupted apply and
 otherwise changes nothing. The apply is refused, and the preview shows a
 running-job chip instead of the button, while any authority suggestion job is
 queued or running: the job links entities to the authority ids it read when it
@@ -224,6 +249,43 @@ authority. In the other direction, the apply holds a lease while it runs, so no
 suggestion job can be queued or claimed until it finishes (details in
 [docs/background-jobs.md](./background-jobs.md) "Authority suggestion failure
 visibility & retry"). Linked from the backfill page.
+
+**The repair's merge respects honorific classes (FR10.2 with FR4.1a; incident
+2027-01-01):** `normalizeForMatching` strips honorifics, so a normalized-name
+group can hold "Mr. Ward", "Mrs. Ward", "Mrs Ward" and "Ward". The first
+production apply merged 21 such groups across a male and a female name (423
+links), and was undone from a point-in-time copy. The merge now classes each
+name by its titles as the suggestion job does (`classifyHonorific`, see
+"Compatible names" above: male `mr`, `master`, `sir`; female `mrs`, `miss`,
+`ms`, `madam`, `madame`, `mme`, `mlle`, `lady`; any other stripped title is
+neutral; an inverted name takes the class of its title after the comma, so
+"Ward, Mr." merges with "Mr. Ward" and "Ward, Mrs." with "Mrs. Ward"). When a group
+holds any gendered name, male or female, the male names merge with each other
+and the female names with each other, each into its own survivor by the same
+rule (most members, then lowest id), and every name with no or a neutral
+honorific ("Ward", "Dr Ward") is left for a curator, because it could be a
+man or a woman (review R-11): in {"Mrs. Ward", "Mrs Ward", "Dr Ward", "Ward"}
+only the two "Mrs" names merge. A group whose names are all of one gendered
+class ("Mrs. Ward" and "Mrs Ward") merges whole. A group with no gendered name
+("A. D. Pope" and "A.D. Pope", or "Dr Pope" and "Dr. Pope") merges as before.
+A name `classifyHonorific` classes `ambiguous`, that is a couple (review R-12,
+narrowed to couples by R-18; see "Compatible names" above for the forms), is left for a curator in every group and never
+merged, even into a group with no gendered name. The repair and the
+suggestion job share that classifier (review R-17): the job does not
+auto-link an ambiguous name either. The preview lists the groups it split under "Groups split by
+honorific", with the ambiguous names marked, and counts the names left alone.
+Under "Left for a curator" it lists every name a split left alone, per split
+group, beside the gendered names it was kept apart from, each with its
+authority id, member count and a link to its authority page, marked
+`ambiguous` where that is the reason, and the total (review R-16). Names in
+one group that are the same name written the same way, apart from case and
+punctuation ("Brackley" and "Brackley.", two "Mr & Mrs Brackley"; compared
+with `normalizeComparable`, which keeps titles, and "&" read as "and"), are
+marked `exact duplicate`, listed next to each other, and counted above the
+list, so a curator can clear those harmless sets at a glance (review R-19). This is the
+curator's follow-up work list: the duplicates the repair cannot resolve by
+honorific class alone. The page shows the first 500 names and says so when
+there are more.
 
 **Containment shortcut in fuzzy pre-filter (A2.1, added 2026-06-13):** Alongside
 the max-denominator `similarityScore`, the fuzzy pre-filter also promotes any

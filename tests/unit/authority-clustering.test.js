@@ -46,6 +46,107 @@ describe('classifyHonorific (FR4.1a)', () => {
   ])('%s is %s', (name, expected) => {
     expect(classifyHonorific(name)).toBe(expected);
   });
+
+  // Review R-17 (plan Step 38) made this the one classifier for the suggestion
+  // job and the repair. Review R-18 (plan Step 40) narrowed its `ambiguous`
+  // class to real couples: "and" or "&" next to an honorific, or a male and a
+  // female honorific in one name. R-17 had classed any name with two
+  // honorifics or an honorific after a comma as ambiguous, which caught common
+  // catalogue forms such as "Rev. Dr. John Smith" and "Smith, Sir John".
+  it.each([
+    ['Mr. and Mrs. Ward', 'ambiguous'],
+    ['Mr & Mrs Ward', 'ambiguous'],
+    ['Mr & Mrs Tarrant', 'ambiguous'],
+    ['Mrs. and Mr. Ward', 'ambiguous'],
+    ['Dr. and Mrs. Smith', 'ambiguous'],
+    ['Mrs. Ward, Mr.', 'ambiguous']
+  ])('classes a couple as ambiguous: %s is %s (review R-18)', (name, expected) => {
+    expect(classifyHonorific(name)).toBe(expected);
+  });
+
+  // Review R-18: an inverted name takes the class of its title after the
+  // comma. "Ward, Mrs.", "Ward, Mr.", "Ward, Dr." and "Sir John Ward, Esq."
+  // were pinned `ambiguous` under R-17; they are changed on purpose.
+  it.each([
+    ['Ward, Mrs.', 'female'],
+    ['Ward, Mr.', 'male'],
+    ['Smith, Sir John', 'male'],
+    ['Jane Doe, Dr.', 'neutral'],
+    ['Smith, John, Rev.', 'neutral'],
+    ['Ward, Dr.', 'neutral']
+  ])('an inverted name takes the class of its title: %s is %s (review R-18)', (name, expected) => {
+    expect(classifyHonorific(name)).toBe(expected);
+  });
+
+  // Review R-18: several titles that do not conflict take the gendered one
+  // when there is one, else neutral.
+  it.each([
+    ['Rev. Dr. John Smith', 'neutral'],
+    ['Sir John Ward, Esq.', 'male'],
+    ['Dr. Mrs. Ward', 'female']
+  ])('non-conflicting titles: %s is %s (review R-18)', (name, expected) => {
+    expect(classifyHonorific(name)).toBe(expected);
+  });
+
+  it.each([
+    ['Ward', null],
+    ['Ward Mrs', null],
+    ['Ward, Royal', null],
+    ['Mrs. Ward', 'female'],
+    ['Mr. Ward and Sons', 'male']
+  ])('a single leading honorific, or none, keeps its class: %s is %s (review R-17, R-18)', (name, expected) => {
+    expect(classifyHonorific(name)).toBe(expected);
+  });
+});
+
+// Review R-17: an `ambiguous` name (since R-18, a couple) is compatible with no
+// other name, so a pair that includes one never auto-links, through the exact
+// or the embedding path (FR4.1a, FR4.4); the job makes it a suggestion instead
+// (FR4.3, FR3.4). Under R-17 ['Ward, Mrs.', 'Ward'] and
+// ['Ward, Mrs.', 'Ward, Mrs.'] were pinned here as incompatible; R-18 classes
+// "Ward, Mrs." female, so they moved, on purpose, to the compatible cases below.
+describe('namesCompatible: ambiguous names (review R-17, R-18)', () => {
+  it.each([
+    ['Mr & Mrs Ward', 'Mr Ward'],
+    ['Mr & Mrs Ward', 'Mrs Ward'],
+    ['Mr & Mrs Ward', 'Ward'],
+    ['Mr & Mrs Ward', 'Dr Ward'],
+    ['Ward, Mrs.', 'Mr Ward'],
+    ['Ward, Mrs.', 'Mr. Ward'],
+    ['Mr. and Mrs. Royal Fisk', 'Royal Fisk'],
+    ['Mr & Mrs Ward', 'Mr & Mrs Ward']
+  ])('"%s" vs "%s" is not compatible', (a, b) => {
+    expect(namesCompatible(a, b, 'person')).toBe(false);
+    expect(namesCompatible(b, a, 'person')).toBe(false);
+  });
+
+  // Review R-18: titled names that are not couples behave like any other
+  // name, so identical ones link again.
+  it.each([
+    ['Rev. Dr. John Smith', 'Rev. Dr. John Smith'],
+    ['Ward, Mrs.', 'Mrs. Ward'],
+    ['Ward, Mrs.', 'Ward'],
+    ['Ward, Mrs.', 'Ward, Mrs.'],
+    ['Jane Doe, Dr.', 'Dr. Jane Doe']
+  ])('"%s" vs "%s" is compatible (review R-18)', (a, b) => {
+    expect(namesCompatible(a, b, 'person')).toBe(true);
+    expect(namesCompatible(b, a, 'person')).toBe(true);
+  });
+
+  it('a pair of ordinary names is unchanged', () => {
+    expect(namesCompatible('Mr Ward', 'Mr. Ward', 'person')).toBe(true);
+    expect(namesCompatible('Mrs. Ward', 'Ward', 'person')).toBe(true);
+    expect(namesCompatible('Mr Ward', 'Mrs Ward', 'person')).toBe(false);
+  });
+
+  it('an ambiguous member splits a component that would otherwise link', () => {
+    const a = entity(1, 'Royal Fisk');
+    const b = entity(2, 'Mr. and Mrs. Royal Fisk');
+    const c = entity(3, 'Royal Fisk');
+    const result = buildClusters({ edges: [edge(a, b, 'embedding'), edge(a, c, 'exact')] });
+    expect(result.clusters.map((cl) => cl.members.map((m) => m.id))).toEqual([[1, 3]]);
+    expect(pairIds(result.suggestOnly)).toEqual([[1, 2]]);
+  });
 });
 
 describe('namesCompatible: FR4.1 examples table', () => {

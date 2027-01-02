@@ -287,6 +287,93 @@ describe('compatible-name auto-approval (FR4.1, FR4.3)', () => {
   });
 });
 
+// Review R-17: the job read only a name's leading honorific, so a couple
+// ("Mr & Mrs Harlan Tarrantby") counted as male and an inverted name
+// ("Wardlowe, Mrs.") as untitled, and either could be auto-linked to one
+// person's authority. The job now shares the repair's classifier: a couple is
+// `ambiguous`, never auto-linked through the exact or the embedding path, and
+// becomes a pending suggestion toward its partner's authority instead. Since
+// review R-18 an inverted name takes its title's class, so "Wardlowe, Mrs."
+// is female and stays apart from "Mr Wardlowe" by the honorific mismatch
+// (FR4.1a, FR4.3, FR4.4, FR3.4; docs/knowledge-graph-design.md "Compatible
+// names").
+describe('couple and inverted names are never auto-linked to the wrong class (review R-17, R-18)', () => {
+  async function pendingSuggestions(entityId) {
+    return (await db.allAsync(
+      "SELECT suggested_authority_id FROM authority_link_suggestions WHERE entity_id = ? AND status = 'pending' ORDER BY suggested_authority_id",
+      [entityId]
+    )).map((row) => Number(row.suggested_authority_id));
+  }
+
+  it.each([
+    ['exact path, couple', 'Mr & Mrs Harlan Tarrantby', 'Harlan Tarrantby'],
+    ['exact path, inverted', 'Wardlowe, Mrs.', 'Mr Wardlowe'],
+    ['embedding path, couple', 'Mr. and Mrs. Corwin Balfreth', 'Corwin Balfreth']
+  ])('%s: "%s" stays unlinked and gets a pending suggestion for "%s"\'s authority', async (label, ambiguousName, partnerName) => {
+    const authority = Number(await makeAuthority(`${partnerName} (curated)`));
+    const collectionId = await makeCollection(`Flap ambiguous ${label}`);
+    const partner = await seed(collectionId, partnerName, { authorityId: authority });
+    const ambiguous = await seed(collectionId, ambiguousName);
+
+    const job = await runJob(collectionId);
+
+    expect(job.status).toBe('done');
+    expect(await authorityOf(ambiguous)).toBeNull();
+    expect(await writeCount(ambiguous)).toBe(0);
+    expect(await pendingSuggestions(ambiguous)).toEqual([authority]);
+    expect(Number(await authorityOf(partner))).toBe(authority);
+  });
+
+  it('a pair of two ordinary names still links as before', async () => {
+    const collectionId = await makeCollection('Flap ambiguous control');
+    const dotted = await seed(collectionId, 'Mr. Alvin Dunsmere');
+    const plain = await seed(collectionId, 'Mr Alvin Dunsmere');
+    const job = await runJob(collectionId);
+    expect(job.status).toBe('done');
+    expect(await authorityOf(dotted)).toBeTruthy();
+    expect(await authorityOf(dotted)).toBe(await authorityOf(plain));
+  });
+});
+
+// Review R-18: R-17's `ambiguous` rule also caught titled names that are not
+// couples ("Rev. Dr. John Smith", "Smith, Sir John"), so two identical such
+// entities were suggest-only and, with no authority yet, got nothing. The
+// class is now narrowed to couples, and an inverted name takes the class of
+// its title after the comma (FR4.1a, FR4.4; docs/knowledge-graph-design.md
+// "Compatible names").
+describe('titled names that are not couples link again (review R-18)', () => {
+  it('two identical "Rev. Dr." entities link to one new authority', async () => {
+    const collectionId = await makeCollection('Flap titled identical');
+    const first = await seed(collectionId, 'Rev. Dr. Josiah Pembertwill');
+    const second = await seed(collectionId, 'Rev. Dr. Josiah Pembertwill');
+    const job = await runJob(collectionId);
+    expect(job.status).toBe('done');
+    expect(await authorityOf(first)).toBeTruthy();
+    expect(await authorityOf(first)).toBe(await authorityOf(second));
+    expect(progressOf(job)).toMatchObject({ authoritiesCreated: 1, droppedSuggestOnlyPairs: 0 });
+  });
+
+  it('an inverted female name links with the same female name', async () => {
+    const collectionId = await makeCollection('Flap inverted female');
+    const inverted = await seed(collectionId, 'Quellbury, Mrs.');
+    const leading = await seed(collectionId, 'Mrs. Quellbury');
+    const job = await runJob(collectionId);
+    expect(job.status).toBe('done');
+    expect(await authorityOf(inverted)).toBeTruthy();
+    expect(await authorityOf(inverted)).toBe(await authorityOf(leading));
+  });
+
+  it('an inverted female name is still never linked with a male name', async () => {
+    const collectionId = await makeCollection('Flap inverted mismatch');
+    const inverted = await seed(collectionId, 'Ravensholt, Mrs.');
+    const male = await seed(collectionId, 'Mr. Ravensholt');
+    const job = await runJob(collectionId);
+    expect(job.status).toBe('done');
+    expect(await authorityOf(inverted)).toBeNull();
+    expect(await authorityOf(male)).toBeNull();
+  });
+});
+
 describe('audit trail and reruns (FR6.1, FR6.2, FR1.3, NFR2)', () => {
   let collectionId;
   let first;
