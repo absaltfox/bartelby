@@ -465,7 +465,10 @@ describe('authority repair (FR10)', () => {
       const split = plan.samples.splitGroups;
       expect(split).toHaveLength(1);
       expect(split[0].male.map((a) => a.id)).toEqual([honorificIds.mrWard]);
-      expect(split[0].female.map((a) => a.id)).toEqual([honorificIds.mrsWardDot, honorificIds.mrsWard]);
+      // Plan Step 44 split the `female` list into `femaleMarried` and
+      // `femaleUnmarried`; this pin read `female` and changed on purpose.
+      expect(split[0].femaleMarried.map((a) => a.id)).toEqual([honorificIds.mrsWardDot, honorificIds.mrsWard]);
+      expect(split[0].femaleUnmarried).toEqual([]);
       expect(split[0].leftForCurator.map((a) => a.id)).toEqual([honorificIds.ward]);
 
       const res = await adminAgent.get(REPAIR_PATH).expect(200);
@@ -559,10 +562,12 @@ describe('authority repair (FR10)', () => {
         { survivor: r11.drPellowDot, merged: [r11.drPellow] }
       ]);
 
-      const quillSplit = plan.samples.splitGroups.find((g) => g.female.some((a) => a.id === r11.mrsQuillDot));
+      // Plan Step 44: `female` became `femaleMarried` (Mrs), changed on purpose.
+      const quillSplit = plan.samples.splitGroups.find((g) => g.femaleMarried.some((a) => a.id === r11.mrsQuillDot));
       expect(quillSplit).toBeTruthy();
       expect(quillSplit.male).toEqual([]);
-      expect(quillSplit.female.map((a) => a.id)).toEqual([r11.mrsQuillDot, r11.mrsQuill]);
+      expect(quillSplit.femaleMarried.map((a) => a.id)).toEqual([r11.mrsQuillDot, r11.mrsQuill]);
+      expect(quillSplit.femaleUnmarried).toEqual([]);
       expect(quillSplit.leftForCurator.map((a) => a.id)).toEqual([r11.drQuill, r11.quill]);
 
       const res = await adminAgent.get(REPAIR_PATH).expect(200);
@@ -656,7 +661,8 @@ describe('authority repair (FR10)', () => {
 
       const tarrantSplit = plan.samples.splitGroups.find((g) => g.ambiguous.some((a) => a.id === r12.coupleAmp));
       expect(tarrantSplit.male.map((a) => a.id).sort((x, y) => x - y)).toEqual([r12.mrTarrant, r12.invertedMr].sort((x, y) => x - y));
-      expect(tarrantSplit.female.map((a) => a.id)).toEqual([r12.invertedMrs]);
+      // Plan Step 44: `female` became `femaleMarried` ("Tarrant, Mrs."), changed on purpose.
+      expect(tarrantSplit.femaleMarried.map((a) => a.id)).toEqual([r12.invertedMrs]);
 
       const res = await adminAgent.get(REPAIR_PATH).expect(200);
       expect(res.text).toMatch(/ambiguous/i);
@@ -820,6 +826,212 @@ describe('authority repair (FR10)', () => {
         `<a href="/admin/knowledge/authorities/${r19.dr}">Dr\\. Brackley</a> \\(#${r19.dr}, 1 member\\)`
       ));
     });
+  });
+
+  // Plan Step 44 (v115 repair preview): the female class held Mrs, Miss and
+  // Ms together, so the repair merged "Miss Pope" (x2) with "Mrs. Pope" and
+  // "Mrs Pope", and "Miss McKenzie" with "Mrs. McKenzie", who in this corpus
+  // are often different women (a daughter and her mother). Married (Mrs, Mme,
+  // Madame; Lady until review R-22 made it ambiguous) and unmarried (Miss, Mlle) female names are now different
+  // classes; a Ms or Madam name is ambiguous and left for a curator in any
+  // group (FR10.2, FR4.1a, NFR3; docs/knowledge-graph-design.md "Authority
+  // repair").
+  describe('Miss and Mrs names are kept apart; Ms is ambiguous (plan Step 44)', () => {
+    const s44 = {};
+
+    async function authorityOf(entityId) {
+      return Number((await db.getAsync('SELECT authority_id FROM entities WHERE id = ?', [entityId])).authority_id);
+    }
+
+    async function withMembers(name, count) {
+      const id = await makeAuthority(name);
+      const members = [];
+      for (let i = 0; i < count; i += 1) members.push(await makeEntity(name, id));
+      return { id, members };
+    }
+
+    beforeAll(async () => {
+      // One normalized group ("pope"), the preview's shape plus a male pair,
+      // an untitled and a neutral name.
+      s44.mrsPopeDot = await withMembers('Mrs. Pope', 2);
+      s44.mrsPope = await withMembers('Mrs Pope', 1);
+      s44.missPopeA = await withMembers('Miss Pope', 2);
+      s44.missPopeB = await withMembers('Miss Pope', 1);
+      s44.msPope = await withMembers('Ms Pope', 1);
+      s44.pope = await withMembers('Pope', 1);
+      s44.drPope = await withMembers('Dr. Pope', 1);
+      s44.mrPopeDot = await withMembers('Mr. Pope', 2);
+      s44.mrPope = await withMembers('Mr Pope', 1);
+      // A group ("mckenzie") of one Miss and one Mrs name, and nothing else.
+      s44.missMcKenzie = await withMembers('Miss McKenzie', 1);
+      s44.mrsMcKenzie = await withMembers('Mrs. McKenzie', 3);
+      // An inverted Miss name takes its title's class and merges with Miss.
+      s44.missLoftus = await withMembers('Miss Loftus', 2);
+      s44.invertedMissLoftus = await withMembers('Loftus, Miss', 1);
+      s44.mrsLoftus = await withMembers('Mrs Loftus', 1);
+    });
+
+    function groupsOf(plan) {
+      return plan.samples.mergeGroups.map((g) => ({ survivor: g.survivor.id, merged: g.merged.map((a) => a.id) }));
+    }
+
+    function splitContaining(plan, authorityId) {
+      return plan.samples.splitGroups.find((g) => [
+        ...g.male, ...g.femaleMarried, ...g.femaleUnmarried, ...g.leftForCurator, ...g.ambiguous
+      ].some((a) => a.id === authorityId));
+    }
+
+    const ids = (list) => list.map((a) => a.id);
+
+    it('the preview merges Mrs with Mrs, Miss with Miss and Mr with Mr, and never Miss with Mrs', async () => {
+      const { planRepair } = require('../../utils/authority-repair');
+      const plan = await planRepair();
+      expect(groupsOf(plan)).toEqual([
+        { survivor: s44.mrsPopeDot.id, merged: [s44.mrsPope.id] },
+        { survivor: s44.missPopeA.id, merged: [s44.missPopeB.id] },
+        { survivor: s44.mrPopeDot.id, merged: [s44.mrPope.id] },
+        { survivor: s44.missLoftus.id, merged: [s44.invertedMissLoftus.id] }
+      ]);
+
+      const pope = splitContaining(plan, s44.mrsPopeDot.id);
+      expect(ids(pope.male)).toEqual([s44.mrPopeDot.id, s44.mrPope.id]);
+      expect(ids(pope.femaleMarried)).toEqual([s44.mrsPopeDot.id, s44.mrsPope.id]);
+      expect(ids(pope.femaleUnmarried)).toEqual([s44.missPopeA.id, s44.missPopeB.id]);
+      expect(ids(pope.leftForCurator)).toEqual([s44.pope.id, s44.drPope.id]);
+      expect(ids(pope.ambiguous)).toEqual([s44.msPope.id]);
+
+      const mckenzie = splitContaining(plan, s44.missMcKenzie.id);
+      expect(ids(mckenzie.femaleMarried)).toEqual([s44.mrsMcKenzie.id]);
+      expect(ids(mckenzie.femaleUnmarried)).toEqual([s44.missMcKenzie.id]);
+      expect(mckenzie.leftForCurator).toEqual([]);
+      expect(mckenzie.ambiguous).toEqual([]);
+
+      const loftus = splitContaining(plan, s44.mrsLoftus.id);
+      expect(ids(loftus.femaleUnmarried)).toEqual([s44.missLoftus.id, s44.invertedMissLoftus.id]);
+      expect(ids(loftus.femaleMarried)).toEqual([s44.mrsLoftus.id]);
+
+      const res = await adminAgent.get(REPAIR_PATH).expect(200);
+      expect(res.text).toMatch(/married female:/);
+      expect(res.text).toMatch(/unmarried female:/);
+      expect(res.text).toMatch(/Miss.{0,40}Mrs.{0,80}never merge/);
+      expect(res.text).toMatch(/Ms/);
+    });
+
+    it('the apply never merges a Miss and a Mrs name and leaves Ms, untitled and neutral names alone', async () => {
+      const res = await adminAgent.post(REPAIR_PATH).type('form').send({ _csrf: await freshToken(adminAgent) });
+      expect(res.headers.location).toMatch(/repair\?applied=1/);
+
+      const expectOn = async (group, authorityId) => {
+        for (const id of group.members) expect(await authorityOf(id)).toBe(authorityId);
+      };
+      await expectOn(s44.mrsPopeDot, s44.mrsPopeDot.id);
+      await expectOn(s44.mrsPope, s44.mrsPopeDot.id);
+      await expectOn(s44.missPopeA, s44.missPopeA.id);
+      await expectOn(s44.missPopeB, s44.missPopeA.id);
+      await expectOn(s44.mrPopeDot, s44.mrPopeDot.id);
+      await expectOn(s44.mrPope, s44.mrPopeDot.id);
+      for (const group of [s44.msPope, s44.pope, s44.drPope, s44.missMcKenzie, s44.mrsMcKenzie, s44.mrsLoftus]) {
+        await expectOn(group, group.id);
+      }
+      await expectOn(s44.invertedMissLoftus, s44.missLoftus.id);
+
+      const remaining = (await db.allAsync('SELECT id FROM authorities')).map((r) => Number(r.id));
+      for (const group of [s44.msPope, s44.pope, s44.drPope, s44.missMcKenzie, s44.mrsMcKenzie, s44.mrsLoftus]) {
+        expect(remaining).toContain(group.id);
+      }
+    });
+
+    it('a second apply leaves the split names as they are (FR10.6)', async () => {
+      const before = await snapshot();
+      const res = await adminAgent.post(REPAIR_PATH).type('form').send({ _csrf: await freshToken(adminAgent) });
+      expect(res.headers.location).toMatch(/applied=1/);
+      expect(await snapshot()).toEqual(before);
+    });
+  });
+
+  // Review R-22 (plan Step 46): Step 44 filed "Lady" as married, so the repair
+  // merged "Lady Fenwick" into "Mrs. Fenwick". In a 19th-century corpus "Lady"
+  // is a knight's wife ("Lady Fenwick") or a peer's daughter, often unmarried
+  // ("Lady Mary Fenwick"), so a Lady name is ambiguous: left for a curator in
+  // any group, never merged, not even with an identical Lady name (FR10.2,
+  // FR4.1a, NFR3; docs/knowledge-graph-design.md "Authority repair").
+  describe('a Lady name is ambiguous and left for a curator (review R-22)', () => {
+    const s46 = {};
+
+    async function authorityOf(entityId) {
+      return Number((await db.getAsync('SELECT authority_id FROM entities WHERE id = ?', [entityId])).authority_id);
+    }
+
+    async function withMembers(name, count) {
+      const id = await makeAuthority(name);
+      const members = [];
+      for (let i = 0; i < count; i += 1) members.push(await makeEntity(name, id));
+      return { id, members };
+    }
+
+    beforeAll(async () => {
+      // One normalized group ("fenwick"): two Mrs names, two identical Lady
+      // names and a Miss name.
+      s46.mrsFenwickDot = await withMembers('Mrs. Fenwick', 2);
+      s46.mrsFenwick = await withMembers('Mrs Fenwick', 1);
+      s46.ladyFenwickA = await withMembers('Lady Fenwick', 2);
+      s46.ladyFenwickB = await withMembers('Lady Fenwick', 1);
+      s46.missFenwick = await withMembers('Miss Fenwick', 1);
+      // A group ("fenshaw") of two identical Lady names and nothing else.
+      s46.ladyFenshawA = await withMembers('Lady Fenshaw', 1);
+      s46.ladyFenshawB = await withMembers('Lady Fenshaw', 1);
+    });
+
+    const ids = (list) => list.map((a) => a.id);
+
+    function splitContaining(plan, authorityId) {
+      return plan.samples.splitGroups.find((g) => [
+        ...g.male, ...g.femaleMarried, ...g.femaleUnmarried, ...g.leftForCurator, ...g.ambiguous
+      ].some((a) => a.id === authorityId));
+    }
+
+    function mergedIds(plan) {
+      return plan.samples.mergeGroups.flatMap((g) => [g.survivor.id, ...g.merged.map((a) => a.id)]);
+    }
+
+    it('the preview merges the Mrs names only and lists every Lady name as ambiguous', async () => {
+      const { planRepair } = require('../../utils/authority-repair');
+      const plan = await planRepair();
+      const merged = mergedIds(plan);
+      for (const lady of [s46.ladyFenwickA, s46.ladyFenwickB, s46.ladyFenshawA, s46.ladyFenshawB]) {
+        expect(merged).not.toContain(lady.id);
+      }
+      expect(plan.samples.mergeGroups).toContainEqual(expect.objectContaining({
+        survivor: expect.objectContaining({ id: s46.mrsFenwickDot.id }),
+        merged: [expect.objectContaining({ id: s46.mrsFenwick.id })]
+      }));
+
+      const fenwick = splitContaining(plan, s46.mrsFenwickDot.id);
+      expect(ids(fenwick.femaleMarried)).toEqual([s46.mrsFenwickDot.id, s46.mrsFenwick.id]);
+      expect(ids(fenwick.femaleUnmarried)).toEqual([s46.missFenwick.id]);
+      expect(ids(fenwick.ambiguous)).toEqual([s46.ladyFenwickA.id, s46.ladyFenwickB.id]);
+    });
+
+    it('the apply merges neither a Lady name into a Mrs name nor two identical Lady names', async () => {
+      const res = await adminAgent.post(REPAIR_PATH).type('form').send({ _csrf: await freshToken(adminAgent) });
+      expect(res.headers.location).toMatch(/repair\?applied=1/);
+
+      for (const group of [s46.ladyFenwickA, s46.ladyFenwickB, s46.ladyFenshawA, s46.ladyFenshawB, s46.missFenwick, s46.mrsFenwickDot]) {
+        for (const id of group.members) expect(await authorityOf(id)).toBe(group.id);
+      }
+      for (const id of s46.mrsFenwick.members) expect(await authorityOf(id)).toBe(s46.mrsFenwickDot.id);
+    });
+  });
+
+  // Review R-23 (plan Step 47): an ambiguous name is compatible with no name,
+  // not even an identical one, so two "Ms Pope" or two "Lady Fenshaw"
+  // authorities are never merged; the preview says so in its rule text
+  // (docs/knowledge-graph-design.md "Compatible names", "Authority repair").
+  it('the preview says an ambiguous name is left for a curator even beside an identical name (review R-23)', async () => {
+    const res = await adminAgent.get(REPAIR_PATH).expect(200);
+    expect(res.text).toContain(
+      'An ambiguous name is never linked or merged automatically, not even with an identical name, and is left for a curator.'
+    );
   });
 
   // Production incident 2027-01-01: the delete step failed on a Turso

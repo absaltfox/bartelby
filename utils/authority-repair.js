@@ -5,8 +5,9 @@
 //   1. merge authorities of the same type whose normalizeForMatching names are
 //      equal into the FR3.3 survivor, through the existing merge path (FR10.2),
 //      recording each moved entity in entity_changes (review R-05); a group
-//      holding both a male and a female honorific is split by FR4.1a class
-//      first (splitByHonorific, incident 2027-01-01);
+//      holding a gendered honorific (male, married or unmarried female) is
+//      split by FR4.1a class first (splitByHonorific, incident 2027-01-01,
+//      plan Step 44);
 //   2. delete an authority only when nothing references it and it carries no
 //      description, properties or external identifier; anything else is kept
 //      and listed (FR10.3);
@@ -77,7 +78,12 @@ async function findUnknownReferencingTables(db) {
 // left for a curator in every group; since review R-18 an inverted name
 // ("Ward, Mrs.") takes the class of its title after the comma. Review R-17: the
 // class comes from classifyHonorific in utils/authority-clustering.js, the
-// same classifier the suggestion job uses.
+// same classifier the suggestion job uses. Plan Step 44 (v115 preview, which
+// merged "Miss Pope" with "Mrs. Pope" and "Miss McKenzie" with "Mrs.
+// McKenzie"): married (Mrs, Mme, Madame) and unmarried (Miss, Mlle)
+// female names are two classes, so a group holds up to three gendered
+// sub-groups, and a Ms, Madam or (review R-22, plan Step 46) Lady name is
+// ambiguous and left for a curator, even beside an identical name.
 // The FR3.3 survivor rule then applies inside each sub-group
 // (docs/knowledge-graph-design.md "Authority repair").
 function splitByHonorific(groups) {
@@ -85,35 +91,46 @@ function splitByHonorific(groups) {
   const splitGroups = [];
   for (const group of groups) {
     if (group.length < 2) continue;
-    const male = [];
-    const female = [];
+    const byClass = { male: [], 'female-married': [], 'female-unmarried': [] };
     const untitledOrNeutral = [];
     const ambiguous = [];
     for (const a of group) {
       const honorific = classifyHonorific(a.canonical_name);
       if (honorific === 'ambiguous') ambiguous.push(a);
-      else if (honorific === 'male') male.push(a);
-      else if (honorific === 'female') female.push(a);
+      else if (byClass[honorific]) byClass[honorific].push(a);
       else untitledOrNeutral.push(a);
     }
-    const gendered = male.length > 0 || female.length > 0;
-    const leftForCurator = gendered ? untitledOrNeutral : [];
-    // Nothing left out and no male/female conflict: the whole group merges.
-    if (!ambiguous.length && !leftForCurator.length && !(male.length && female.length)) {
+    const gendered = Object.values(byClass).filter((list) => list.length > 0);
+    const leftForCurator = gendered.length ? untitledOrNeutral : [];
+    // Nothing left out and at most one gendered class: the whole group merges.
+    if (!ambiguous.length && !leftForCurator.length && gendered.length <= 1) {
       mergeable.push(group);
       continue;
     }
-    if (gendered) mergeable.push(male, female);
+    if (gendered.length) mergeable.push(...gendered);
     else mergeable.push(untitledOrNeutral);
-    splitGroups.push({ authorityType: group[0].authority_type, male, female, leftForCurator, ambiguous });
+    splitGroups.push({
+      authorityType: group[0].authority_type,
+      male: byClass.male,
+      femaleMarried: byClass['female-married'],
+      femaleUnmarried: byClass['female-unmarried'],
+      leftForCurator,
+      ambiguous
+    });
   }
   splitGroups.sort((x, y) => minMemberId(x) - minMemberId(y));
   return { mergeable, splitGroups };
 }
 
+// Every gendered name of a split group, in id order (plan Step 44: three
+// classes).
+function genderedNamesOf(splitGroup) {
+  return [...splitGroup.male, ...splitGroup.femaleMarried, ...splitGroup.femaleUnmarried];
+}
+
 function minMemberId(splitGroup) {
   return Math.min(...[
-    ...splitGroup.male, ...splitGroup.female, ...splitGroup.leftForCurator, ...splitGroup.ambiguous
+    ...genderedNamesOf(splitGroup), ...splitGroup.leftForCurator, ...splitGroup.ambiguous
   ].map((a) => a.id));
 }
 
@@ -256,7 +273,7 @@ function buildCuratorWork(splitGroups, limit) {
     groups.push({
       authorityType: group.authorityType,
       // The same-class names the curator names were kept apart from, for context.
-      gendered: [...group.male, ...group.female]
+      gendered: genderedNamesOf(group)
         .sort((x, y) => x.id - y.id)
         .map((a) => ({ id: a.id, canonical_name: a.canonical_name, member_count: a.member_count })),
       names,

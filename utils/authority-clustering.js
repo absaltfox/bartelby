@@ -16,13 +16,36 @@
 const { normalizeComparable, normalizeForMatching, stripHonorifics } = require('./entity-resolution');
 const { STOPWORDS } = require('./authority-suggestion-pipeline');
 
-// FR4.1a: leading honorific classes. Every other honorific that
-// normalizeForMatching strips (dr, rev, capt, col, ...) is neutral.
+// FR4.1a: honorific classes. Every other honorific that normalizeForMatching
+// strips (dr, rev, capt, col, ...) is neutral. Plan Step 44 (v115 repair
+// preview): the one female class held Mrs, Miss and Ms together, so the repair
+// merged "Miss Pope" with "Mrs. Pope", who in this 19th-century corpus are
+// often different women (a daughter and her mother). Married and unmarried
+// female titles are now separate classes, and Ms and Madam, which say
+// neither, make a name ambiguous (docs/knowledge-graph-design.md "Compatible
+// names"). Review R-22 (plan Step 46): Lady is ambiguous too, not married. It
+// titles a knight's or baronet's wife ("Lady Fisk") and also a peer's
+// daughter, often unmarried ("Lady Mary Fisk"), so filing it as married merged
+// "Lady X" with "Mrs X", who may be two women.
 const MALE_HONORIFICS = new Set(['mr', 'master', 'sir']);
-const FEMALE_HONORIFICS = new Set(['mrs', 'miss', 'ms', 'madam', 'madame', 'mme', 'mlle', 'lady']);
+const FEMALE_MARRIED_HONORIFICS = new Set(['mrs', 'mme', 'madame']);
+const FEMALE_UNMARRIED_HONORIFICS = new Set(['miss', 'mlle']);
+const AMBIGUOUS_HONORIFICS = new Set(['ms', 'madam', 'lady']);
+
+// The classes that never match one another (FR4.1a): a male, a married female
+// and an unmarried female name are three classes.
+const GENDERED_CLASSES = ['male', 'female-married', 'female-unmarried'];
 
 function isHonorificToken(token) {
-  return MALE_HONORIFICS.has(token) || FEMALE_HONORIFICS.has(token) || stripHonorifics([token]).length === 0;
+  return MALE_HONORIFICS.has(token)
+    || FEMALE_MARRIED_HONORIFICS.has(token)
+    || FEMALE_UNMARRIED_HONORIFICS.has(token)
+    || AMBIGUOUS_HONORIFICS.has(token)
+    || stripHonorifics([token]).length === 0;
+}
+
+function isGenderedClass(honorific) {
+  return GENDERED_CLASSES.includes(honorific);
 }
 
 function tokensOf(text) {
@@ -33,8 +56,9 @@ function tokensOf(text) {
  * FR4.1a: the one honorific classifier, shared by the suggestion job
  * (namesCompatible) and the authority repair (utils/authority-repair.js
  * splitByHonorific), so the job never links what the repair would leave for a
- * curator (review R-17). Returns 'male', 'female', 'neutral', 'ambiguous' or
- * null (no honorific).
+ * curator (review R-17). Returns 'male', 'female-married' (Mrs, Mme,
+ * Madame), 'female-unmarried' (Miss, Mlle), 'neutral', 'ambiguous' or
+ * null (no honorific) (plan Step 44; Lady is ambiguous since review R-22).
  *
  * A title is the run of honorific tokens that starts the name or starts a
  * comma-separated part of it, so an inverted name ("Ward, Mrs.", "Smith, Sir
@@ -45,7 +69,11 @@ function tokensOf(text) {
  * the R-12/R-17 rule that also caught "Rev. Dr. John Smith" and "Smith, Sir
  * John"): "and" or "&" next to an honorific ("Mr. and Mrs. Ward", "Dr & Mrs
  * Ward"), or titles holding both a male and a female honorific ("Mrs. Ward,
- * Mr."). Otherwise several titles take the gendered one when there is one
+ * Mr."). Since plan Step 44 a name is also `ambiguous` when its titles hold
+ * both a married and an unmarried female honorific ("Mrs. Miss Pope"), or a
+ * Ms, Madam or Lady, which do not say whether the woman is married ("Ms
+ * Pope", "Lady Mary Fisk"; review R-22).
+ * Otherwise several titles take the gendered one when there is one
  * ("Sir John Ward, Esq." is male), else neutral ("Rev. Dr. John Smith")
  * (docs/knowledge-graph-design.md "Compatible names").
  */
@@ -69,17 +97,22 @@ function classifyHonorific(name) {
       titles.push(token);
     }
   }
-  const male = titles.some((t) => MALE_HONORIFICS.has(t));
-  const female = titles.some((t) => FEMALE_HONORIFICS.has(t));
-  if (male && female) return 'ambiguous';
-  if (male) return 'male';
-  if (female) return 'female';
+  if (titles.some((t) => AMBIGUOUS_HONORIFICS.has(t))) return 'ambiguous';
+  const classes = [];
+  if (titles.some((t) => MALE_HONORIFICS.has(t))) classes.push('male');
+  if (titles.some((t) => FEMALE_MARRIED_HONORIFICS.has(t))) classes.push('female-married');
+  if (titles.some((t) => FEMALE_UNMARRIED_HONORIFICS.has(t))) classes.push('female-unmarried');
+  if (classes.length > 1) return 'ambiguous';
+  if (classes.length === 1) return classes[0];
   if (titles.length) return 'neutral';
   return null;
 }
 
+// FR4.1a: two different gendered classes never match (plan Step 44: married
+// against unmarried female is a mismatch, like male against female). A
+// neutral or missing honorific matches any class.
 function honorificsMismatch(left, right) {
-  return (left === 'male' && right === 'female') || (left === 'female' && right === 'male');
+  return isGenderedClass(left) && isGenderedClass(right) && left !== right;
 }
 
 // FR4.1b: a significant token has two or more letters and is not a pipeline
@@ -118,7 +151,8 @@ function isLeadingPrefix(left, right) {
 
 function featuresCompatible(left, right) {
   if (left.entityType !== right.entityType) return false;
-  // Review R-17, narrowed by R-18: an ambiguous name (a couple) is
+  // Review R-17, narrowed by R-18: an ambiguous name (a couple, or since plan
+  // Steps 44 and 46 a Ms, Madam or Lady name) is
   // compatible with no name, not even an identical one, so a pair holding one
   // never auto-links through the exact or the embedding path; the job turns
   // it into a suggestion where an authority exists (FR4.3, FR3.4).
@@ -132,7 +166,8 @@ function featuresCompatible(left, right) {
 
 /**
  * FR4.1 / FR1.1 step 2: two names are compatible when neither is ambiguous
- * (a couple; review R-17, R-18), they have no honorific
+ * (a couple, or a Ms, Madam or Lady name; review R-17, R-18, R-22), they
+ * have no honorific
  * mismatch and, unless they are an exact normalized match, each has two or
  * more significant tokens and (places only) neither is a leading-prefix
  * qualifier of the other.

@@ -175,24 +175,38 @@ classifier, `classifyHonorific` in `utils/authority-clustering.js`, serves
 both the suggestion job and the authority repair (review R-17), so the job
 never links a name the repair would leave for a curator. A name's titles are
 the honorifics that start it or start a comma-separated part of it, so an
-inverted name is read by the title after its comma: "Ward, Mrs." is female,
-"Ward, Mr." and "Smith, Sir John" are male, "Jane Doe, Dr." and "Smith, John,
-Rev." are neutral. An honorific elsewhere, without a comma before it ("Ward
-Mrs"), is not a title. Each title is male (`mr`, `master`, `sir`), female
-(`mrs`, `miss`, `ms`, `madam`, `madame`, `mme`, `mlle`, `lady`) or neutral
-(any other honorific `normalizeForMatching` strips). Several titles that do
-not conflict take the gendered one when there is one ("Sir John Ward, Esq."
-is male), else neutral ("Rev. Dr. John Smith"); male against female is a
-mismatch. Only a couple is `ambiguous` (review R-18 narrowed the rule, which
-had also caught titled names such as "Rev. Dr. John Smith"): "and" or "&"
-next to an honorific ("Mr. and Mrs. Ward", "Mr & Mrs Ward", "Dr. and Mrs.
-Smith"), or titles holding both a male and a female honorific ("Mrs. Ward,
-Mr."). Two identical titled names that are not couples ("Rev. Dr. John
-Smith" twice) are an exact match and link like any other.
+inverted name is read by the title after its comma: "Ward, Mrs." is married
+female, "Pope, Miss" unmarried female, "Ward, Mr." and "Smith, Sir John" are
+male, "Jane Doe, Dr." and "Smith, John, Rev." are neutral. An honorific
+elsewhere, without a comma before it ("Ward Mrs"), is not a title. Each title
+is male (`mr`, `master`, `sir`), married female (`female-married`: `mrs`,
+`mme`, `madame`), unmarried female (`female-unmarried`: `miss`, `mlle`),
+ambiguous (`ms`, `madam`, `lady`) or neutral (any other honorific
+`normalizeForMatching` strips). Married and unmarried female are separate
+classes because in this 19th-century corpus "Miss Pope" and "Mrs. Pope" are
+often different women, a daughter and her mother (intent 261230 plan Step 44,
+after the v115 repair preview merged them); Ms and Madam do not say which, so
+a name carrying one is ambiguous. Lady does not say which either (review R-22,
+plan Step 46): "Lady Fisk" is a knight's or baronet's wife, but "Lady Mary
+Fisk" is a peer's daughter, often unmarried, so a Lady name is ambiguous too. Several titles that do not conflict take the
+gendered one when there is one ("Sir John Ward, Esq." is male, "Dr. Miss Ward"
+unmarried female), else neutral ("Rev. Dr. John Smith"); any two different
+gendered classes (male, married female, unmarried female) are a mismatch. A
+name is `ambiguous` when it names a couple (review R-18 narrowed the rule,
+which had also caught titled names such as "Rev. Dr. John Smith"): "and" or
+"&" next to an honorific ("Mr. and Mrs. Ward", "Mr & Mrs Ward", "Dr. and Mrs.
+Smith"), or titles holding two gendered classes ("Mrs. Ward, Mr.", "Mrs. Miss
+Pope"); or when a title is Ms, Madam or Lady ("Ms Pope", "Pope, Ms.",
+"Lady Mary Fisk"). Two
+identical titled names that are not ambiguous ("Rev. Dr. John Smith" twice,
+"Miss Pope" twice) are an exact match and link like any other.
 An ambiguous name is compatible with no name, not even an identical one, so a
 pair that includes one is never auto-linked through either the exact or the
 embedding path; it becomes a pending suggestion where its partner has an
-authority, and is otherwise counted as a dropped suggest-only pair. A
+authority, and is otherwise counted as a dropped suggest-only pair. This holds
+for two identical ambiguous names too (review R-23): two "Ms Pope", two "Lady
+Fisk" or a "Madam Fisk" beside a plain "Fisk" are never linked or merged
+automatically, by the job or the repair, and are left for a curator. A
 significant token has two or more letters and is not a pipeline stopword, so
 an initial is not one. The honorific check also stops exact-match pairs,
 because `normalizeForMatching` strips honorifics.
@@ -200,9 +214,14 @@ because `normalizeForMatching` strips honorifics.
 | Type | Name 1 | Name 2 | Exact normalized match? | Compatible? | Why |
 |---|---|---|---|---|---|
 | person | Mr Fisk | Mrs Fisk | yes | no | male vs female honorific |
+| person | Miss Fisk | Mrs Fisk | yes | no | unmarried vs married female honorific |
+| person | Ms Fisk | Mrs Fisk | yes | no | "Ms Fisk" is ambiguous (Ms) |
+| person | Lady Fisk | Mrs Fisk | yes | no | "Lady Fisk" is ambiguous (Lady) |
+| person | Ms Fisk | Ms Fisk | yes | no | identical, but an ambiguous name never links |
 | person | Mr. Jessop | Jessop | yes | yes | exact match, no honorific mismatch |
 | person | Mr & Mrs Jessop | Jessop | yes | no | "Mr & Mrs Jessop" is ambiguous (a couple) |
-| person | Jessop, Mrs. | Mr Jessop | yes | no | "Jessop, Mrs." is female (inverted) against male |
+| person | Jessop, Mrs. | Mr Jessop | yes | no | "Jessop, Mrs." is married female (inverted) against male |
+| person | Jessop, Miss | Mrs. Jessop | yes | no | "Jessop, Miss" is unmarried female (inverted) against married |
 | person | Rev. Dr. John Jessop | Rev. Dr. John Jessop | yes | yes | neutral titles, not a couple |
 | person | Royal Fisk | Royal M. Fisk | no | yes | two significant tokens each |
 | person | Fisk | Royal Fisk | no | no | "Fisk" has one significant token |
@@ -226,7 +245,8 @@ previews, and `POST` (admin-only, CSRF-checked, audited as
 `admin.authority_repair_applied`) applies, four idempotent repairs of the
 damage the old job left (`utils/authority-repair.js`): merge authorities of
 the same type and normalized name into the survivor through the authority merge
-path, never across a male and a female honorific (below), writing one
+path, never across two honorific classes (male, married female, unmarried
+female; below), writing one
 `entity_changes` row per moved entity (`field`
 `authority_id`, old and new ids, the applying admin, and a note naming the
 repair and the merged authority), because the merge path itself moves members
@@ -256,24 +276,37 @@ group can hold "Mr. Ward", "Mrs. Ward", "Mrs Ward" and "Ward". The first
 production apply merged 21 such groups across a male and a female name (423
 links), and was undone from a point-in-time copy. The merge now classes each
 name by its titles as the suggestion job does (`classifyHonorific`, see
-"Compatible names" above: male `mr`, `master`, `sir`; female `mrs`, `miss`,
-`ms`, `madam`, `madame`, `mme`, `mlle`, `lady`; any other stripped title is
-neutral; an inverted name takes the class of its title after the comma, so
-"Ward, Mr." merges with "Mr. Ward" and "Ward, Mrs." with "Mrs. Ward"). When a group
-holds any gendered name, male or female, the male names merge with each other
-and the female names with each other, each into its own survivor by the same
-rule (most members, then lowest id), and every name with no or a neutral
-honorific ("Ward", "Dr Ward") is left for a curator, because it could be a
-man or a woman (review R-11): in {"Mrs. Ward", "Mrs Ward", "Dr Ward", "Ward"}
-only the two "Mrs" names merge. A group whose names are all of one gendered
-class ("Mrs. Ward" and "Mrs Ward") merges whole. A group with no gendered name
-("A. D. Pope" and "A.D. Pope", or "Dr Pope" and "Dr. Pope") merges as before.
-A name `classifyHonorific` classes `ambiguous`, that is a couple (review R-12,
-narrowed to couples by R-18; see "Compatible names" above for the forms), is left for a curator in every group and never
-merged, even into a group with no gendered name. The repair and the
+"Compatible names" above: male `mr`, `master`, `sir`; married female `mrs`,
+`mme`, `madame`; unmarried female `miss`, `mlle`; `ms`, `madam` and `lady`
+make a name ambiguous; any other stripped title is neutral; an inverted name
+takes the class of its title after the comma, so "Ward, Mr." merges with
+"Mr. Ward", "Ward, Mrs." with "Mrs. Ward" and "Pope, Miss" with "Miss
+Pope"). When a group holds any gendered name, the male names merge with each
+other, the married female names with each other and the unmarried female
+names with each other, each into its own survivor by the same rule (most
+members, then lowest id), and every name with no or a neutral honorific
+("Ward", "Dr Ward") is left for a curator, because it could be anyone
+(review R-11): in {"Mrs. Ward", "Mrs Ward", "Dr Ward", "Ward"} only the two
+"Mrs" names merge. A Miss and a Mrs name never merge (plan Step 44: the v115
+preview merged "Miss Pope" twice with "Mrs. Pope" and "Mrs Pope", and "Miss
+McKenzie" with "Mrs. McKenzie", who in this corpus are often different
+women): in {"Mrs. Pope", "Mrs Pope", "Miss Pope", "Miss Pope", "Ms Pope",
+"Pope", "Dr. Pope"} the two "Mrs" names merge, the two "Miss" names merge,
+and "Ms Pope", "Pope" and "Dr. Pope" are left for a curator. A group whose
+names are all of one gendered class ("Mrs. Ward" and "Mrs Ward") merges
+whole. A group with no gendered name ("A. D. Pope" and "A.D. Pope", or "Dr
+Pope" and "Dr. Pope") merges as before. A name `classifyHonorific` classes
+`ambiguous`, that is a couple or a name titled Ms, Madam or Lady (review R-12,
+narrowed to couples by R-18, widened to Ms and Madam by plan Step 44 and to
+Lady by review R-22; see
+"Compatible names" above for the forms), is left for a curator in every group and never
+merged, even into a group with no gendered name and even with an identical
+name (review R-23: two "Ms Pope" or two "Lady Fenshaw" authorities stay
+apart; the preview's rule text says so). The repair and the
 suggestion job share that classifier (review R-17): the job does not
 auto-link an ambiguous name either. The preview lists the groups it split under "Groups split by
-honorific", with the ambiguous names marked, and counts the names left alone.
+honorific", with each class listed (male, married female, unmarried female)
+and the ambiguous names marked, and counts the names left alone.
 Under "Left for a curator" it lists every name a split left alone, per split
 group, beside the gendered names it was kept apart from, each with its
 authority id, member count and a link to its authority page, marked
