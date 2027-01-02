@@ -62,7 +62,7 @@
         <tr>
           <td>Leave mixed-honorific names for a curator</td>
           <td><%= plan.counts.leftForCurator %> in <%= plan.counts.splitGroups %> group<%= plan.counts.splitGroups === 1 ? '' : 's' %> split by honorific</td>
-          <td>In a group holding a male name (Mr, Sir) or a female name (Mrs, Miss), only names of the same class merge; names with no or another title (Dr, Rev) could be either and are left for a curator. An inverted name takes its title after the comma ("Ward, Mrs." is female). Ambiguous names, which name a couple (<%= plan.counts.ambiguousNames %> of them: "Mr &amp; Mrs Ward", "Dr. and Mrs. Ward"), are always left for a curator.</td>
+          <td>In a group holding a male name (Mr, Sir), a married female name (Mrs, Mme, Madame) or an unmarried female name (Miss, Mlle), only names of the same class merge: a Miss and a Mrs name never merge, since they are often different women. Names with no or another title (Dr, Rev) could be anyone and are left for a curator. An inverted name takes its title after the comma ("Pope, Miss" is unmarried). Ambiguous names (<%= plan.counts.ambiguousNames %> of them), which name a couple ("Mr &amp; Mrs Ward", "Dr. and Mrs. Ward") or carry Ms, Madam or Lady, which do not say whether the woman is married, are always left for a curator. An ambiguous name is never linked or merged automatically, not even with an identical name, and is left for a curator.</td>
         </tr>
         <tr>
           <td>Delete unused authorities</td>
@@ -111,7 +111,9 @@
       "Mrs. Ward"; FR4.1a splits it by honorific class (FR10.2). Review R-11:
       a group with any gendered name is split, so either class list can be
       empty and is then omitted. Review R-12, narrowed by R-18: couple names
-      are listed as ambiguous. %>
+      are listed as ambiguous. Plan Step 44: married and unmarried female
+      names are separate classes; Ms and Madam names are ambiguous, and
+      since review R-22 (plan Step 46) Lady names too. %>
   <% if (plan.samples.splitGroups && plan.samples.splitGroups.length) { %>
     <section class="settings-section" aria-labelledby="repair-split-heading">
       <h2 id="repair-split-heading">Groups split by honorific</h2>
@@ -119,7 +121,8 @@
         <% plan.samples.splitGroups.forEach(function(group) {
              var parts = [
                { label: 'male', list: group.male },
-               { label: 'female', list: group.female },
+               { label: 'married female', list: group.femaleMarried },
+               { label: 'unmarried female', list: group.femaleUnmarried },
                { label: 'left for a curator', list: group.leftForCurator },
                { label: 'ambiguous, left for a curator', list: group.ambiguous || [] }
              ].filter(function(part) { return part.list.length; }); %>

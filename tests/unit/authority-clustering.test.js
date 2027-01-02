@@ -28,18 +28,31 @@ function pairIds(pairs) {
 }
 
 describe('classifyHonorific (FR4.1a)', () => {
+  // Plan Step 44 (v115 repair preview): the single `female` class held Mrs,
+  // Miss and Ms together, so the repair merged "Miss Pope" with "Mrs. Pope",
+  // who in this corpus are often different women (a daughter and her
+  // mother). The female rows below expected `female` and were changed on
+  // purpose: Mrs, Mme and Madame are `female-married`; Miss and Mlle
+  // `female-unmarried`; Ms and Madam say neither and are `ambiguous`.
+  // Review R-22 (plan Step 46): "Lady Fisk" was pinned `female-married` under
+  // Step 44 and is changed on purpose to `ambiguous`. In a 19th-century corpus
+  // "Lady" is a knight's or baronet's wife ("Lady Fisk") or a peer's daughter,
+  // often unmarried ("Lady Mary Fisk"), so it does not say which.
   it.each([
     ['Mr Royal Fisk', 'male'],
     ['Mr. Jessop', 'male'],
     ['MASTER Tom Fisk', 'male'],
     ['Sir John Fisk', 'male'],
-    ['Mrs Royal Fisk', 'female'],
-    ['Miss Fisk', 'female'],
-    ['Ms. Fisk', 'female'],
-    ['Madame Fisk', 'female'],
-    ['Mme Fisk', 'female'],
-    ['Mlle. Fisk', 'female'],
-    ['Lady Fisk', 'female'],
+    ['Mrs Royal Fisk', 'female-married'],
+    ['Miss Fisk', 'female-unmarried'],
+    ['Ms. Fisk', 'ambiguous'],
+    ['Madame Fisk', 'female-married'],
+    ['Mme Fisk', 'female-married'],
+    ['Mlle. Fisk', 'female-unmarried'],
+    ['Lady Fisk', 'ambiguous'],
+    ['Lady Mary Fisk', 'ambiguous'],
+    ['Fisk, Lady', 'ambiguous'],
+    ['Madam Fisk', 'ambiguous'],
     ['Dr. Fisk', 'neutral'],
     ['Capt Fisk', 'neutral'],
     ['Royal Fisk', null]
@@ -66,9 +79,12 @@ describe('classifyHonorific (FR4.1a)', () => {
 
   // Review R-18: an inverted name takes the class of its title after the
   // comma. "Ward, Mrs.", "Ward, Mr.", "Ward, Dr." and "Sir John Ward, Esq."
-  // were pinned `ambiguous` under R-17; they are changed on purpose.
+  // were pinned `ambiguous` under R-17; they are changed on purpose. Plan
+  // Step 44 changed "Ward, Mrs." from `female` to `female-married`, on purpose.
   it.each([
-    ['Ward, Mrs.', 'female'],
+    ['Ward, Mrs.', 'female-married'],
+    ['Pope, Miss', 'female-unmarried'],
+    ['Pope, Ms.', 'ambiguous'],
     ['Ward, Mr.', 'male'],
     ['Smith, Sir John', 'male'],
     ['Jane Doe, Dr.', 'neutral'],
@@ -79,12 +95,25 @@ describe('classifyHonorific (FR4.1a)', () => {
   });
 
   // Review R-18: several titles that do not conflict take the gendered one
-  // when there is one, else neutral.
+  // when there is one, else neutral. Plan Step 44 changed "Dr. Mrs. Ward"
+  // from `female` to `female-married`, on purpose.
   it.each([
     ['Rev. Dr. John Smith', 'neutral'],
     ['Sir John Ward, Esq.', 'male'],
-    ['Dr. Mrs. Ward', 'female']
+    ['Dr. Mrs. Ward', 'female-married'],
+    ['Dr. Miss Ward', 'female-unmarried']
   ])('non-conflicting titles: %s is %s (review R-18)', (name, expected) => {
+    expect(classifyHonorific(name)).toBe(expected);
+  });
+
+  // Plan Step 44: titles that disagree on married and unmarried, or that
+  // include Ms or Madam, do not say which woman is meant.
+  it.each([
+    ['Mrs. Miss Pope', 'ambiguous'],
+    ['Pope, Mrs., Miss', 'ambiguous'],
+    ['Dr. Ms. Pope', 'ambiguous'],
+    ['Miss & Mrs Pope', 'ambiguous']
+  ])('conflicting female titles: %s is %s (plan Step 44)', (name, expected) => {
     expect(classifyHonorific(name)).toBe(expected);
   });
 
@@ -92,7 +121,7 @@ describe('classifyHonorific (FR4.1a)', () => {
     ['Ward', null],
     ['Ward Mrs', null],
     ['Ward, Royal', null],
-    ['Mrs. Ward', 'female'],
+    ['Mrs. Ward', 'female-married'],
     ['Mr. Ward and Sons', 'male']
   ])('a single leading honorific, or none, keeps its class: %s is %s (review R-17, R-18)', (name, expected) => {
     expect(classifyHonorific(name)).toBe(expected);
@@ -146,6 +175,64 @@ describe('namesCompatible: ambiguous names (review R-17, R-18)', () => {
     const result = buildClusters({ edges: [edge(a, b, 'embedding'), edge(a, c, 'exact')] });
     expect(result.clusters.map((cl) => cl.members.map((m) => m.id))).toEqual([[1, 3]]);
     expect(pairIds(result.suggestOnly)).toEqual([[1, 2]]);
+  });
+});
+
+// Plan Step 44 (v115 repair preview): Miss and Mrs forms of one surname are
+// often a daughter and her mother in this corpus, so a married and an
+// unmarried female name are different classes, like male against female;
+// a name titled Ms or Madam says neither and is ambiguous, compatible with
+// nothing (FR4.1a, FR4.4; docs/knowledge-graph-design.md "Compatible names").
+describe('namesCompatible: married and unmarried female names (plan Step 44)', () => {
+  it.each([
+    ['Miss Fisk', 'Mrs Fisk'],
+    ['Miss Adela Fisk', 'Mrs. Adela M. Fisk'],
+    ['Mlle. Fisk', 'Mme Fisk'],
+    ['Miss Fisk', 'Lady Fisk'],
+    ['Pope, Miss', 'Mrs. Pope'],
+    ['Miss Pope', 'Mr Pope'],
+    ['Mrs Pope', 'Mr Pope'],
+    ['Ms Pope', 'Ms Pope'],
+    ['Ms Pope', 'Mrs Pope'],
+    ['Ms Pope', 'Miss Pope'],
+    ['Ms. Adela Pope', 'Adela Pope'],
+    ['Madam Pope', 'Madam Pope'],
+    // Review R-22 (plan Step 46): a Lady name is ambiguous, so it never
+    // matches a Mrs, a Miss or another Lady name, not even an identical one.
+    ['Lady Fisk', 'Mrs Fisk'],
+    ['Lady Fisk', 'Mrs. Fisk'],
+    ['Lady Fisk', 'Lady Fisk'],
+    ['Lady Mary Fisk', 'Lady Mary Fisk'],
+    ['Lady Mary Fisk', 'Mrs. Mary M. Fisk'],
+    ['Lady Fisk', 'Fisk']
+  ])('"%s" vs "%s" is not compatible', (a, b) => {
+    expect(namesCompatible(a, b, 'person')).toBe(false);
+    expect(namesCompatible(b, a, 'person')).toBe(false);
+  });
+
+  it.each([
+    ['Miss Pope', 'Miss Pope'],
+    ['Miss Pope', 'Pope, Miss'],
+    ['Mrs. Pope', 'Mrs Pope'],
+    // normalizeForMatching does not strip "mme", so this is a non-exact
+    // pair and each side needs two significant tokens (FR4.1b).
+    ['Mme Adela Pope', 'Mrs Adela Pope'],
+    // Review R-22 (plan Step 46): Madame stays married when Lady leaves.
+    ['Madame Adela Pope', 'Mrs Adela Pope'],
+    ['Miss Pope', 'Pope'],
+    ['Dr Adela Pope', 'Miss Adela Pope']
+  ])('"%s" vs "%s" is compatible', (a, b) => {
+    expect(namesCompatible(a, b, 'person')).toBe(true);
+    expect(namesCompatible(b, a, 'person')).toBe(true);
+  });
+
+  it('a Miss and a Mrs name bridged by an untitled name link nobody', () => {
+    const miss = entity(1, 'Miss Royal Fisk');
+    const bare = entity(2, 'Royal Fisk');
+    const mrs = entity(3, 'Mrs Royal Fisk');
+    const result = buildClusters({ edges: [edge(miss, bare, 'exact'), edge(bare, mrs, 'exact')] });
+    expect(result.clusters).toEqual([]);
+    expect(result.unlinkedBySplitCount).toBe(3);
   });
 });
 

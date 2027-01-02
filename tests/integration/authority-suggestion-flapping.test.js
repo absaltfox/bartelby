@@ -374,6 +374,89 @@ describe('titled names that are not couples link again (review R-18)', () => {
   });
 });
 
+// Plan Step 44 (v115 repair preview): the job classed Mrs, Miss and Ms as one
+// `female` class, so "Miss Fisk" and "Mrs Fisk" auto-linked, though in this
+// corpus they are often a daughter and her mother. A married (Mrs, Mme,
+// Madame; Lady until review R-22 made it ambiguous) and an unmarried (Miss, Mlle) female name are now different
+// classes, and a Ms or Madam name is ambiguous, never auto-linked through the
+// exact or the embedding path (FR4.1a, FR4.4, NFR3;
+// docs/knowledge-graph-design.md "Compatible names").
+describe('Miss and Mrs are never auto-linked; Ms is ambiguous (plan Step 44)', () => {
+  it.each([
+    ['exact path, Miss and Mrs', 'Miss Fiskerton', 'Mrs Fiskerton'],
+    ['embedding path, Miss and Mrs', 'Miss Adela Fiskholme', 'Mrs. Adela M. Fiskholme'],
+    ['exact path, inverted Miss and Mrs', 'Fisklade, Miss', 'Mrs. Fisklade'],
+    ['exact path, Ms and Mrs', 'Ms Pomfreyton', 'Mrs Pomfreyton'],
+    ['exact path, Ms and untitled', 'Ms. Odile Pomfret', 'Odile Pomfret'],
+    ['exact path, Ms and Ms', 'Ms Pomfrayne', 'Ms Pomfrayne'],
+    ['embedding path, Ms and Miss', 'Ms Odile Pomberly', 'Miss Odile J. Pomberly']
+  ])('%s: "%s" and "%s" stay unlinked', async (label, nameA, nameB) => {
+    const collectionId = await makeCollection(`Flap female classes ${label}`);
+    const a = await seed(collectionId, nameA);
+    const b = await seed(collectionId, nameB);
+    const job = await runJob(collectionId);
+    expect(job.status).toBe('done');
+    expect(await authorityOf(a)).toBeNull();
+    expect(await authorityOf(b)).toBeNull();
+    expect(await writeCount(a)).toBe(0);
+    expect(await writeCount(b)).toBe(0);
+  });
+
+  it('two "Miss" names of one person still link, as do two "Mrs" names', async () => {
+    const collectionId = await makeCollection('Flap female classes control');
+    const missDot = await seed(collectionId, 'Miss Harriet Quenby');
+    const miss = await seed(collectionId, 'Miss Harriet Quenby.');
+    const mrsDot = await seed(collectionId, 'Mrs. Harriet Quenbury');
+    const mrs = await seed(collectionId, 'Mrs Harriet Quenbury');
+    const job = await runJob(collectionId);
+    expect(job.status).toBe('done');
+    expect(await authorityOf(missDot)).toBeTruthy();
+    expect(await authorityOf(missDot)).toBe(await authorityOf(miss));
+    expect(await authorityOf(mrsDot)).toBeTruthy();
+    expect(await authorityOf(mrsDot)).toBe(await authorityOf(mrs));
+    expect(await authorityOf(missDot)).not.toBe(await authorityOf(mrsDot));
+  });
+});
+
+// Review R-22 (plan Step 46): Step 44 filed "Lady" as married, so the job
+// auto-linked "Lady Fisk" with "Mrs Fisk". In this corpus "Lady" is a knight's
+// wife ("Lady Fisk") or a peer's daughter, often unmarried ("Lady Mary Fisk"),
+// so a Lady name is ambiguous: never auto-linked through the exact or the
+// embedding path, not even with an identical Lady name (FR4.1a, FR4.4, NFR3;
+// docs/knowledge-graph-design.md "Compatible names").
+describe('a Lady name is ambiguous and never auto-linked (review R-22)', () => {
+  it.each([
+    ['exact path, Lady and Mrs', 'Lady Fenmarsh', 'Mrs Fenmarsh'],
+    ['exact path, Lady and Miss', 'Lady Fenholt', 'Miss Fenholt'],
+    ['exact path, Lady and Lady', 'Lady Fenwycke', 'Lady Fenwycke'],
+    ['embedding path, Lady and Mrs', 'Lady Mary Fenbridge', 'Mrs. Mary M. Fenbridge']
+  ])('%s: "%s" and "%s" stay unlinked', async (label, nameA, nameB) => {
+    const collectionId = await makeCollection(`Flap Lady ${label}`);
+    const a = await seed(collectionId, nameA);
+    const b = await seed(collectionId, nameB);
+    const job = await runJob(collectionId);
+    expect(job.status).toBe('done');
+    expect(await authorityOf(a)).toBeNull();
+    expect(await authorityOf(b)).toBeNull();
+    expect(await writeCount(a)).toBe(0);
+    expect(await writeCount(b)).toBe(0);
+  });
+
+  it.each([
+    ['Mme', 'Mme Odile Fenworth', 'Mme. Odile Fenworth'],
+    ['Madame', 'Madame Lucie Fenlowe', 'Madame Lucie Fenlowe'],
+    ['Mrs', 'Mrs. Agnes Fenchurch', 'Mrs Agnes Fenchurch']
+  ])('two "%s" names of one person still link (married stays married)', async (label, nameA, nameB) => {
+    const collectionId = await makeCollection(`Flap Lady control ${label}`);
+    const a = await seed(collectionId, nameA);
+    const b = await seed(collectionId, nameB);
+    const job = await runJob(collectionId);
+    expect(job.status).toBe('done');
+    expect(await authorityOf(a)).toBeTruthy();
+    expect(await authorityOf(a)).toBe(await authorityOf(b));
+  });
+});
+
 describe('audit trail and reruns (FR6.1, FR6.2, FR1.3, NFR2)', () => {
   let collectionId;
   let first;
