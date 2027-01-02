@@ -21,9 +21,14 @@
       <span>Preview of the repairs below; nothing changes until you apply them.</span>
       <span class="entity-meta__sep" aria-hidden="true">·</span>
       <span>Applying again changes nothing that is already repaired.</span>
+      <span class="entity-meta__sep" aria-hidden="true">·</span>
+      <span>If an apply stops partway, what finished is kept and applying again finishes the rest.</span>
     </p>
   </div>
 
+  <%# A refused apply (a job or another apply in progress) and an apply that
+      stopped partway after its retries (incident 2027-01-01) both return here
+      with the explanation in `error` (FR10.1). %>
   <% if (typeof errorMessage !== 'undefined' && errorMessage) { %>
     <div class="callout callout--error"><%= errorMessage %></div>
   <% } %>
@@ -53,6 +58,11 @@
           <td>Merge duplicate authorities</td>
           <td><%= plan.counts.mergedAuthorities %> in <%= plan.counts.mergeGroups %> group<%= plan.counts.mergeGroups === 1 ? '' : 's' %></td>
           <td>Same type and same normalized name; members and suggestions move to the authority with the most members (lowest id on a tie).</td>
+        </tr>
+        <tr>
+          <td>Leave mixed-honorific names for a curator</td>
+          <td><%= plan.counts.leftForCurator %> in <%= plan.counts.splitGroups %> group<%= plan.counts.splitGroups === 1 ? '' : 's' %> split by honorific</td>
+          <td>In a group holding a male name (Mr, Sir) or a female name (Mrs, Miss), only names of the same class merge; names with no or another title (Dr, Rev) could be either and are left for a curator. An inverted name takes its title after the comma ("Ward, Mrs." is female). Ambiguous names, which name a couple (<%= plan.counts.ambiguousNames %> of them: "Mr &amp; Mrs Ward", "Dr. and Mrs. Ward"), are always left for a curator.</td>
         </tr>
         <tr>
           <td>Delete unused authorities</td>
@@ -91,6 +101,54 @@
             Keep <a href="/admin/knowledge/authorities/<%= group.survivor.id %>"><%= group.survivor.canonical_name %></a>
             (#<%= group.survivor.id %>, <%= group.survivor.member_count %> member<%= group.survivor.member_count === 1 ? '' : 's' %>);
             merge <% group.merged.forEach(function(a, i) { %><%= i ? ', ' : '' %><a href="/admin/knowledge/authorities/<%= a.id %>"><%= a.canonical_name %></a> (#<%= a.id %>)<% }) %>
+          </li>
+        <% }) %>
+      </ul>
+    </section>
+  <% } %>
+
+  <%# Incident 2027-01-01: a normalized-name group can join "Mr. Ward" and
+      "Mrs. Ward"; FR4.1a splits it by honorific class (FR10.2). Review R-11:
+      a group with any gendered name is split, so either class list can be
+      empty and is then omitted. Review R-12, narrowed by R-18: couple names
+      are listed as ambiguous. %>
+  <% if (plan.samples.splitGroups && plan.samples.splitGroups.length) { %>
+    <section class="settings-section" aria-labelledby="repair-split-heading">
+      <h2 id="repair-split-heading">Groups split by honorific</h2>
+      <ul>
+        <% plan.samples.splitGroups.forEach(function(group) {
+             var parts = [
+               { label: 'male', list: group.male },
+               { label: 'female', list: group.female },
+               { label: 'left for a curator', list: group.leftForCurator },
+               { label: 'ambiguous, left for a curator', list: group.ambiguous || [] }
+             ].filter(function(part) { return part.list.length; }); %>
+          <li>
+            <% parts.forEach(function(part, p) { %><%= p ? '; ' : '' %><%= part.label %>: <% part.list.forEach(function(a, i) { %><%= i ? ', ' : '' %><a href="/admin/knowledge/authorities/<%= a.id %>"><%= a.canonical_name %></a> (#<%= a.id %>)<% }) %><% }) %>
+          </li>
+        <% }) %>
+      </ul>
+    </section>
+  <% } %>
+
+  <%# Review R-16: the follow-up work list. Every name a split left for a
+      curator (untitled, neutral or ambiguous), per split group, with its
+      authority id, member count and a link; capped at
+      plan.curatorWork.limit names with the total shown (FR10.1, FR10.2).
+      Review R-19: exact duplicates are marked, listed together and counted. %>
+  <% if (plan.curatorWork && plan.curatorWork.total) { %>
+    <section class="settings-section" aria-labelledby="repair-curator-heading">
+      <h2 id="repair-curator-heading">Left for a curator</h2>
+      <p>
+        <%= plan.curatorWork.total %> name<%= plan.curatorWork.total === 1 ? '' : 's' %> left for a curator: the repair did not merge these duplicates because their title does not say whether they are the same person.
+        <% if (plan.curatorWork.exactDuplicates) { %><%= plan.curatorWork.exactDuplicates %> of them <%= plan.curatorWork.exactDuplicates === 1 ? 'is an exact duplicate' : 'are exact duplicates' %> of another name in the same group, written the same way apart from case and punctuation, and are listed next to each other.<% } %>
+        <% if (plan.curatorWork.truncated) { %>Showing the first <%= plan.curatorWork.shown %>.<% } %>
+      </p>
+      <ul>
+        <% plan.curatorWork.groups.forEach(function(group) { %>
+          <li>
+            <% if (group.gendered.length) { %>Kept apart from <% group.gendered.forEach(function(a, i) { %><%= i ? ', ' : '' %><a href="/admin/knowledge/authorities/<%= a.id %>"><%= a.canonical_name %></a> (#<%= a.id %>)<% }) %>: <% } %>
+            <% group.names.forEach(function(n, i) { %><%= i ? ', ' : '' %><a href="/admin/knowledge/authorities/<%= n.id %>"><%= n.canonical_name %></a> (#<%= n.id %>, <%= n.member_count %> member<%= n.member_count === 1 ? '' : 's' %><%= n.reason === 'ambiguous' ? ', ambiguous' : '' %><%= n.exactDuplicate ? ', exact duplicate' : '' %>)<% }) %>
           </li>
         <% }) %>
       </ul>

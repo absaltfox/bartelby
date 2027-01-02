@@ -21,12 +21,60 @@ const { STOPWORDS } = require('./authority-suggestion-pipeline');
 const MALE_HONORIFICS = new Set(['mr', 'master', 'sir']);
 const FEMALE_HONORIFICS = new Set(['mrs', 'miss', 'ms', 'madam', 'madame', 'mme', 'mlle', 'lady']);
 
+function isHonorificToken(token) {
+  return MALE_HONORIFICS.has(token) || FEMALE_HONORIFICS.has(token) || stripHonorifics([token]).length === 0;
+}
+
+function tokensOf(text) {
+  return normalizeComparable(text).split(' ').filter(Boolean);
+}
+
+/**
+ * FR4.1a: the one honorific classifier, shared by the suggestion job
+ * (namesCompatible) and the authority repair (utils/authority-repair.js
+ * splitByHonorific), so the job never links what the repair would leave for a
+ * curator (review R-17). Returns 'male', 'female', 'neutral', 'ambiguous' or
+ * null (no honorific).
+ *
+ * A title is the run of honorific tokens that starts the name or starts a
+ * comma-separated part of it, so an inverted name ("Ward, Mrs.", "Smith, Sir
+ * John", "Smith, John, Rev.") is read by the title after its comma. An
+ * honorific elsewhere, without a comma before it ("Ward Mrs"), is not a title.
+ *
+ * `ambiguous` means a couple, and only a couple (review R-18, which narrowed
+ * the R-12/R-17 rule that also caught "Rev. Dr. John Smith" and "Smith, Sir
+ * John"): "and" or "&" next to an honorific ("Mr. and Mrs. Ward", "Dr & Mrs
+ * Ward"), or titles holding both a male and a female honorific ("Mrs. Ward,
+ * Mr."). Otherwise several titles take the gendered one when there is one
+ * ("Sir John Ward, Esq." is male), else neutral ("Rev. Dr. John Smith")
+ * (docs/knowledge-graph-design.md "Compatible names").
+ */
 function classifyHonorific(name) {
-  const first = normalizeComparable(name).split(' ')[0] || '';
-  if (!first) return null;
-  if (MALE_HONORIFICS.has(first)) return 'male';
-  if (FEMALE_HONORIFICS.has(first)) return 'female';
-  if (stripHonorifics([first]).length === 0) return 'neutral';
+  // "&" is punctuation to normalizeComparable; read it as the word "and".
+  const raw = String(name || '').replace(/&/g, ' and ');
+  const tokens = tokensOf(raw);
+  if (!tokens.length) return null;
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    if (tokens[i] !== 'and') continue;
+    if ((i > 0 && isHonorificToken(tokens[i - 1])) || (i + 1 < tokens.length && isHonorificToken(tokens[i + 1]))) {
+      return 'ambiguous';
+    }
+  }
+
+  const titles = [];
+  for (const part of raw.split(',')) {
+    for (const token of tokensOf(part)) {
+      if (!isHonorificToken(token)) break;
+      titles.push(token);
+    }
+  }
+  const male = titles.some((t) => MALE_HONORIFICS.has(t));
+  const female = titles.some((t) => FEMALE_HONORIFICS.has(t));
+  if (male && female) return 'ambiguous';
+  if (male) return 'male';
+  if (female) return 'female';
+  if (titles.length) return 'neutral';
   return null;
 }
 
@@ -70,6 +118,11 @@ function isLeadingPrefix(left, right) {
 
 function featuresCompatible(left, right) {
   if (left.entityType !== right.entityType) return false;
+  // Review R-17, narrowed by R-18: an ambiguous name (a couple) is
+  // compatible with no name, not even an identical one, so a pair holding one
+  // never auto-links through the exact or the embedding path; the job turns
+  // it into a suggestion where an authority exists (FR4.3, FR3.4).
+  if (left.honorific === 'ambiguous' || right.honorific === 'ambiguous') return false;
   if (honorificsMismatch(left.honorific, right.honorific)) return false;
   if (left.matching && left.matching === right.matching) return true;
   if (left.significant < 2 || right.significant < 2) return false;
@@ -78,7 +131,8 @@ function featuresCompatible(left, right) {
 }
 
 /**
- * FR4.1 / FR1.1 step 2: two names are compatible when they have no honorific
+ * FR4.1 / FR1.1 step 2: two names are compatible when neither is ambiguous
+ * (a couple; review R-17, R-18), they have no honorific
  * mismatch and, unless they are an exact normalized match, each has two or
  * more significant tokens and (places only) neither is a leading-prefix
  * qualifier of the other.

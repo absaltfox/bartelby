@@ -376,7 +376,54 @@ admin triggers and the Jobs page retry refuse with a message, and
 `claimNextQueued()` leaves a queued job queued. A second apply refuses while
 the lease is live. A lease older than 15 minutes counts as released, so a
 request that crashed without releasing it blocks jobs for at most 15 minutes;
-a long apply renews it every 25 merge groups and before its deletes.
+a long apply renews it before every merge group and chunk after the first
+(review R-10).
+
+**The repair's retry and chunking (incident 2027-01-01):** the first production
+apply merged its groups, then its single delete transaction failed on a Turso
+`SERVER_ERROR: Server returned HTTP status 429` after 68 s; the delete and
+relabel steps rolled back and the request returned a 500. The repair now uses
+the same `withTransientRetry` as the suggestion job (`utils/worker-runtime.js`,
+beside `isTransientError`: up to 5 attempts, backoff 1s, 2s, 4s, 8s). Each
+merge group is one transaction, deletes and relabels run in chunks of 200 rows
+with one transaction per chunk, and the `authority_id = 0` clear is one
+statement; each of these is retried whole, and its counts are added only after
+it commits. An error that is not transient, or that outlasts the retries,
+stops the apply: what committed stays, the lease is released, the error goes
+to `logger.error`, the `admin.authority_repair_applied` audit event records
+`completed: false` with the partial counts, the request redirects to the
+preview (not a 500) with a message saying the repair stopped partway, and
+applying again finishes the rest (FR10.6). The
+apply still runs inside the request rather than as a job family.
+
+A stop carries a `reason` (review R-13), recorded on the audit event and used
+for the message: `database_error` (an error that was not transient or outlasted
+the retries); `lease_lost` (a renewal found the lease no longer the apply's,
+so a suggestion job may have started: the message says the repair lost its
+lock and points to the Jobs page, `/admin/jobs`, to apply again once no job is
+running); or `plan_failed` (reading the current authorities to plan the apply
+failed, so nothing changed). A stop after one or more merge groups were
+refused also says how many groups could not be merged. **Readers of
+`admin.authority_repair_applied` must check `completed`:** the same event
+records both a finished apply (`completed: true`) and a stopped one
+(`completed: false`, with `reason`, `error` and the partial counts), so
+counting the event alone overcounts applied repairs.
+
+**A commit hidden by a connection error (review R-14):** a merge group is
+retried whole on a transient error. If the connection drops after the group's
+transaction has committed (an `ECONNRESET` on the reply, say), the retry finds
+the merged authorities already gone, `mergeAuthorities` returns `ok: false`,
+and the group is reported under merge errors ("could not be merged") although
+its merge and its `entity_changes` rows did commit; the `entity_changes` rows
+are written once, by the attempt that committed. A lease renewal has the same
+shape: if a renewal commits but its reply is lost, the retry no longer matches
+the rotated token and the apply stops with the lost-lease message. Both fail
+safe: the apply stops or reports an error, nothing is merged twice, and
+applying again finishes the rest. A `mergeErrors` entry on a re-apply
+therefore does not mean data was lost; check on the authority page whether the
+group's names already point at the survivor. `isTransientError` also treats a
+message containing "429" as transient, so such an error is retried rather than
+stopping the apply at once.
 
 **A stuck job blocking the repair (review R-08):** a job left in `running` by
 a crashed worker blocks the repair until the stale-job recovery at the next

@@ -30,6 +30,30 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// Intent 261230 FR9.1: up to 5 attempts per database write with 1s, 2s, 4s,
+// 8s backoff; the cap matches the IIIF sync's five transient requeues
+// (utils/worker-iiif.js). Shared by the authority suggestion worker and the
+// authority repair, which stopped on a Turso `HTTP status 429` in production
+// on 2027-01-01 (docs/background-jobs.md "Authority suggestion failure
+// visibility & retry"). `fn` must be safe to run again: each caller wraps a
+// whole transaction or a single idempotent write.
+const TRANSIENT_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000];
+
+async function withTransientRetry(fn, { label = 'worker' } = {}) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (attempt > TRANSIENT_RETRY_DELAYS_MS.length || !isTransientError(err)) throw err;
+      console.warn(`[${label}] transient error (attempt ${attempt}), retrying: ${err.message}`);
+      // Called through the module export so a test can spy on the backoff
+      // alone; spying on global setTimeout also caught unrelated 1000 ms
+      // timers and made the repair's retry tests flaky (review R-15).
+      await module.exports.sleep(TRANSIENT_RETRY_DELAYS_MS[attempt - 1]);
+    }
+  }
+}
+
 function makeJobLogger(job, transcriptionJobsAsync) {
   const ts = () => new Date().toISOString();
   return async (msg) => {
@@ -87,6 +111,8 @@ module.exports = {
   BATCH_POLL_MS,
   isTransientError,
   sleep,
+  TRANSIENT_RETRY_DELAYS_MS,
+  withTransientRetry,
   makeJobLogger,
   makeExtractionLogger,
   resolveRuntimeConfig
